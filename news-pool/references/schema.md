@@ -31,7 +31,7 @@
 - **2.0 → 2.1**：新增条目字段 `synopsis`、条目文件命名规则、manifest 条目的 `file` 字段。2.0 写出的条目文件（`items/<id>.json`）仍然有效：旧运行的 manifest 没有 `file`，阅读器回退到按 id 找文件。
 - **运行类型**：`daily`（按 profile 的 interests 筛选，推进各源的时间窗）与 `adhoc`（带 `--query` / `--focus`；不推进时间窗）。
 - **seen.txt**：每行 `<id> kept` 或 `<id> dropped`。daily 运行把经过 triage 的 id 全部写入；adhoc 运行只写 `kept`。新的 daily 运行跳过所有已 finalize 运行里出现过的 id；adhoc 运行只跳过 `kept`。
-- **时间窗按来源计算**：某来源的覆盖终点 = 成功抓取过它的、已 finalize 的 daily 运行里最晚的窗口终点；新窗口从这里减去 `window.overlap_hours` 开始，最长 `window.max_hours`。没被选中或抓取失败的来源不前进。
+- **时间窗按来源计算**：某来源的覆盖终点 = 成功抓取过它的、已 finalize 的 daily 运行里最晚的窗口终点；新窗口从这里减去 `window.overlap_hours` 开始，最长 `window.max_hours`。没被选中或抓取失败的来源不前进。覆盖终点只取最晚的那个，不记录中间的空档：`window.max_hours` 截短了某个来源的时间窗（或 `--since` 给的起点晚于覆盖终点）时，这次 daily 运行 finalize 之后中间那一段就不会再自动抓，`start` 把它记进 `run.json` 的 `window_gaps` 并警告，`status` 也会提前提示。用 `--since` / `--until` 给出过去的时间窗的 daily 运行（回补）不改变覆盖终点。
 - 时间一律是带时区偏移的 ISO 8601（默认 +08:00）。JSON 为 UTF-8。
 
 ## 条目
@@ -67,7 +67,7 @@
   "schema_version": "2.1", "run_id": "20261021-083015", "kind": "daily", "profile": "ai-zh",
   "focus": "", "queries": ["AI 大模型"],
   "window": {"start": "…", "end": "…", "tz": "+08:00"},
-  "sources": {"qbitai": {"start": "…", "end": "…", "ok": true, "fetched": 10, "error": "", "oldest": "…"}},
+  "sources": {"qbitai": {"start": "…", "end": "…", "ok": true, "fetched": 10, "error": "", "oldest": "…", "over_limit": 0}},
   "finalized_at": "…",
   "stats": {"candidates": 412, "new": 236, "events": 31, "items": 24, "by_category": {"AI": 15}},
   "warnings": [],

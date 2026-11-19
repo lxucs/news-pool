@@ -5,9 +5,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from helpers import pin_clock, started_run
+from helpers import pin_clock, started_run, write_run
 
-from newsdigest import cli
+from newsdigest import cli, runs
 from newsdigest.config import (
     CATEGORIES_FILE,
     TIERS_FILE,
@@ -90,6 +90,10 @@ def test_daily_start_uses_profile_sources_and_first_run_window(tmp_path: Path) -
         "gnews",
     ]
     assert run["sources"]["qbitai"]["start"] == (NOW - timedelta(hours=24)).isoformat()
+    assert run["sources"]["qbitai"]["limit"] == 10 and run["sources"]["gnews"]["limit"] == 10
+    assert run["sources"]["gnews"]["queries"] == ["AI 大模型", "智能体"]
+    assert "queries" not in run["sources"]["qbitai"]
+    assert run["window_gaps"] == {} and run["warnings"] == []
     assert run["queries"] == ["AI 大模型", "智能体"]
     assert run["criterion"].startswith("AI 大模型")
     assert run["model"] == "test-model"
@@ -219,3 +223,89 @@ def test_init_ends_with_a_next_line(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert any(line.startswith("[nd] pool: ") for line in lines[:-1])
     assert cli.main(["init", "--pool", str(pool)]) == 0  # profile 已经存在
     assert capsys.readouterr().out.splitlines()[-1].startswith("[nd] next: ")
+
+
+def _covered(pool: Path, until: datetime, *sids: str) -> None:
+    """新闻池里一次已 finalize 的每日运行，`sids` 都成功抓到了 `until`。"""
+    window = ((until - timedelta(hours=24)).isoformat(), until.isoformat())
+    write_run(
+        pool,
+        "20260901-000000",
+        sources=dict.fromkeys(sids, window),
+        fetch_ok=dict.fromkeys(sids, True),
+    )
+
+
+def test_daily_run_after_a_long_break_warns_about_the_gap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pool = tmp_path / "p"
+    assert cli.main(["init", "--pool", str(pool)]) == 0
+    last = NOW - timedelta(days=20)
+    _covered(pool, last, "qbitai", "gnews")
+    capsys.readouterr()
+    run_dir = started_run(pool)
+    out = capsys.readouterr().out
+    run = _run(run_dir)
+    cut = NOW - timedelta(hours=72)
+    assert run["window_gaps"] == {
+        sid: {"start": last.isoformat(), "end": cut.isoformat()} for sid in ("qbitai", "gnews")
+    }
+    (warning,) = run["warnings"]
+    assert f"[nd] warning: {warning}" in out
+    assert warning.startswith("window gap: qbitai, gnews covered until 2026-10-01T08:30:15+08:00")
+    assert "start --since 2026-10-01T08:30:15+08:00 --until 2026-10-18T08:30:15+08:00" in warning
+    # 来源的时间窗被截到 72 小时，条数上限也跟着放大 3 倍
+    assert run["sources"]["qbitai"]["limit"] == 30 and run["sources"]["aihot"]["limit"] == 10
+    assert "long window: limits raised up to x3 for this run only" in out
+    assert "per_source_limit 10 -> 30, per_query_limit 10 -> 30" in out
+    # 临时运行不推进覆盖终点，也就留不下缺口
+    adhoc = _run(started_run(pool, "--focus", "芯片"))
+    assert adhoc["window_gaps"] == {} and adhoc["warnings"] == []
+
+
+def test_backfill_run_over_a_past_range_scales_limits_without_a_gap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pool = tmp_path / "p"
+    assert cli.main(["init", "--pool", str(pool)]) == 0
+    _covered(pool, NOW - timedelta(hours=1), "qbitai")
+    capsys.readouterr()
+    run = _run(
+        started_run(pool, "--since", "2026-10-01T08:00+08:00", "--until", "2026-10-18T08:00+08:00")
+    )
+    out = capsys.readouterr().out
+    assert run["kind"] == "daily" and run["window_gaps"] == {}
+    assert run["sources"]["qbitai"]["end"] == "2026-10-18T08:00:00+08:00"
+    assert run["sources"]["qbitai"]["limit"] == 70  # 17 天，最多放大 7 倍
+    assert "(limit 70)" in out and "at most x7" in out
+
+
+def test_search_sources_use_their_own_queries_unless_query_is_given(tmp_path: Path) -> None:
+    pool = tmp_path / "p"
+    assert cli.main(["init", "--pool", str(pool)]) == 0
+    config = pool / "profile" / "config.json"
+    data = json.loads(config.read_text(encoding="utf-8"))
+    data["hn"] = {"queries": ["LLM", "AI agent"]}
+    config.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    run = _run(started_run(pool, "--only", "hn,gnews"))
+    assert run["sources"]["hn"]["queries"] == ["LLM", "AI agent"]
+    assert run["sources"]["gnews"]["queries"] == ["AI 大模型", "智能体"]
+    run = _run(started_run(pool, "--only", "hn,gnews", "--focus", "芯片"))
+    assert run["sources"]["hn"]["queries"] == ["LLM", "AI agent"]
+    run = _run(started_run(pool, "--only", "hn,gnews", "--query", "Sora"))
+    assert run["sources"]["hn"]["queries"] == run["sources"]["gnews"]["queries"] == ["Sora"]
+
+
+def test_start_that_cannot_write_run_json_leaves_no_empty_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = tmp_path / "p"
+    assert cli.main(["init", "--pool", str(pool)]) == 0
+
+    def denied(run_dir: Path, run: dict) -> None:
+        raise PermissionError(13, "Permission denied", str(run_dir / "run.json"))
+
+    monkeypatch.setattr(runs, "save_run", denied)
+    assert cli.main(["start", "--pool", str(pool)]) == 1
+    assert list((pool / "runs").iterdir()) == []

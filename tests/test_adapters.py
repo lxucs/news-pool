@@ -8,6 +8,7 @@ from helpers import FIXTURES, fixture_text
 from newsdigest.adapters import (
     WSCN_SOURCE_NAME,
     ParseError,
+    article_text,
     is_captcha_page,
     parse_article_page,
     parse_feed,
@@ -215,3 +216,40 @@ def test_feed_rejects_non_feeds(text: str) -> None:
 def test_json_adapters_reject_unexpected_shapes(parser: object, text: str) -> None:
     with pytest.raises(ParseError):
         parser(text)  # type: ignore[operator]
+
+
+def test_article_text_takes_the_body_paragraphs_of_a_real_page() -> None:
+    # 量子位的页面：正文是 div.article 的直接子段落；导语框、署名的 blockquote、顶部二维码弹窗、
+    # 相关文章和页脚里的段落各在各的父元素下，不能混进来。
+    html_text = fixture_text("article_qbitai_body.html")
+    text = article_text(html_text)
+    assert text.startswith(
+        "大家熟悉的那个AI虎将：范式智能（原第四范式），首次把自研模型端到了台前！"
+    )
+    assert text.endswith("*本文系量子位获授权刊载，观点仅为原作者所有。")
+    for noise in (
+        "语言模型单张3090卡即可运行",
+        "允中 发自 凹非寺",
+        "扫码关注量子位",
+        "瞄准BBA",
+        "版权所有",
+    ):
+        assert noise not in text
+    # 描述只是一句副标题：正文才是写摘要的素材
+    assert parse_article_page(html_text, "https://www.qbitai.com/x", CST)["snippet"] == (
+        "语言模型单张3090卡即可运行"
+    )
+
+
+def test_article_text_is_empty_when_the_body_is_loaded_by_script() -> None:
+    # 新智元的页面：正文靠 JS 加载，HTML 里只有一句「正在取这篇稿子…」和页脚
+    assert article_text(fixture_text("article_aiera.html")) == ""
+    assert article_text(fixture_text("article_qbitai.html")) == ""  # 只留了 meta 的裁剪版
+
+
+def test_article_text_tolerates_unclosed_and_stray_tags() -> None:
+    html_text = (
+        "<div><p>菜单</p></div><article><p>第一段<b>加粗</p><p>第二段<p>第三段"
+        "<script>var x = '<p>脚本里的</p>';</script></article></span><footer><p>页脚</p></footer>"
+    )
+    assert article_text(html_text) == "第一段加粗 第二段 第三段"

@@ -9,14 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import SCHEMA_VERSION, __version__, clock
-from .config import (
-    FEEDS_FILE,
-    PROFILE_CONFIG,
-    RESOURCE_FILES,
-    load_feeds,
-    load_settings,
-    resource_path,
-)
+from .config import PROFILE_CONFIG, RESOURCE_FILES, resource_path
 from .console import say, warn
 from .errors import UsageError
 from .normalize import parse_time, parse_tz
@@ -29,16 +22,20 @@ from .pool import (
     Pool,
     compute_windows,
     coverage,
+    gap_warnings,
+    limit_scale,
     new_run_id,
     save_run,
+    window_gaps,
 )
 from .selection import (
+    KIND_FEED,
     KIND_SEARCH,
     PROFILE_ORIGIN,
-    Source,
-    build_registry,
+    load_profile,
     parse_id_list,
     select_sources,
+    source_queries,
     unknown_ids,
 )
 
@@ -103,7 +100,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 def cmd_sources(args: argparse.Namespace) -> int:
     pool = Pool(resolve_pool(args.pool))
-    settings, registry = _load_profile(_profile_dir(args, pool))
+    settings, registry = load_profile(_profile_dir(args, pool))
     configured = settings["sources"]
     unknown = unknown_ids(configured, registry)
     for token in unknown:
@@ -125,7 +122,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         raise UsageError("--hours must be greater than 0")
     pool = Pool(resolve_pool(args.pool))
     profile_dir = _profile_dir(args, pool)
-    settings, registry = _load_profile(profile_dir)
+    settings, registry = load_profile(profile_dir)
     tz = parse_tz(settings["tz"])
     now = clock.now(tz)
     selected = select_sources(
@@ -135,21 +132,34 @@ def cmd_start(args: argparse.Namespace) -> int:
     focus = (args.focus or "").strip()
     kind = KIND_ADHOC if given or focus else KIND_DAILY
     queries = given or list(settings["queries"])
-    if not queries and any(s.kind == KIND_SEARCH for s in selected):
+    # 这次给了 --query 就所有检索源都用它；否则各检索源可以在自己那一节设置里换一套 query。
+    search_queries = {
+        s.id: given or source_queries(settings, s) for s in selected if s.kind == KIND_SEARCH
+    }
+    lacking = [sid for sid, qs in search_queries.items() if not qs]
+    if lacking:
         raise UsageError(
-            "search sources need queries: set `queries` in the profile or pass --query"
+            f"search sources need queries ({', '.join(lacking)}): set `queries` in the profile "
+            "or pass --query"
         )
     criterion = settings["interests"] if kind == KIND_DAILY else (focus or "、".join(queries))
+    cov = coverage([run for _, run in pool.runs()])
     windows, overall = compute_windows(
         now,
         selected,
         kind,
-        coverage([run for _, run in pool.runs()]),
+        cov,
         settings["window"],
         since=_cli_time(args.since, tz, "--since"),
         hours=args.hours,
         until=_cli_time(args.until, tz, "--until"),
     )
+    gaps = window_gaps(windows, cov) if kind == KIND_DAILY else {}  # 临时运行不推进覆盖终点
+    scales = {sid: limit_scale(w, settings["window"]) for sid, w in windows.items()}
+    base_limit = {
+        KIND_FEED: int(settings["per_source_limit"]),
+        KIND_SEARCH: int(settings["per_query_limit"]),
+    }
     pool.runs_dir.mkdir(parents=True, exist_ok=True)
     run_id = new_run_id(now, pool.runs_dir)
     run_dir = pool.runs_dir / run_id
@@ -180,17 +190,27 @@ def cmd_start(args: argparse.Namespace) -> int:
                 "url": src.url,
                 "start": windows[src.id].start.isoformat(),
                 "end": windows[src.id].end.isoformat(),
+                "limit": base_limit[src.kind] * scales[src.id],
+                **({"queries": search_queries[src.id]} if src.id in search_queries else {}),
             }
             for src in selected
         },
+        "window_gaps": {
+            sid: {"start": gap.start.isoformat(), "end": gap.end.isoformat()}
+            for sid, gap in gaps.items()
+        },
         "fetch": {},
-        "warnings": [],
+        "warnings": gap_warnings(gaps),
         "stats": {},
         "settings": settings,
         "resources": {name: str(resource_path(profile_dir, name)) for name in RESOURCE_FILES},
     }
     run_dir.mkdir()
-    save_run(run_dir, run)
+    try:
+        save_run(run_dir, run)
+    except BaseException:
+        run_dir.rmdir()  # 不留下没有 run.json 的空目录
+        raise
     for other_dir, other in pool.runs():
         if other.get("status") == STATUS_STARTED and other_dir != run_dir:
             say(
@@ -200,21 +220,30 @@ def cmd_start(args: argparse.Namespace) -> int:
     say(f"run: {run_dir}")
     say(f"kind: {kind}; criterion: {criterion}")
     for sid, window in windows.items():
-        say(f"  {sid}: {window.start.isoformat()} .. {window.end.isoformat()}")
+        limit = run["sources"][sid]["limit"]
+        say(
+            f"  {sid}: {window.start.isoformat()} .. {window.end.isoformat()}"
+            + (f" (limit {limit})" if scales[sid] > 1 else "")
+        )
     if not windows:
         say("  no sources selected: add `fetch --links FILE` or write candidates/manual.jsonl")
+    top = max(scales.values(), default=1)
+    if top > 1:
+        cfg = settings["window"]
+        feed, search = base_limit[KIND_FEED], base_limit[KIND_SEARCH]
+        say(
+            f"long window: limits raised up to x{top} for this run only (per_source_limit "
+            f"{feed} -> {feed * top}, per_query_limit {search} -> {search * top}; x1 per "
+            f"{float(cfg['scale_hours']):g}h of window, at most x{int(cfg['max_scale'])})"
+        )
+    for message in run["warnings"]:
+        warn(message)
     say(f"next: fetch --run {run_dir}")
     return 0
 
 
 def _profile_dir(args: argparse.Namespace, pool: Pool) -> Path:
     return Path(args.profile).expanduser().resolve() if args.profile else pool.profile_dir
-
-
-def _load_profile(profile_dir: Path) -> tuple[dict[str, Any], dict[str, Source]]:
-    settings = load_settings(profile_dir)
-    registry = build_registry(load_feeds(resource_path(profile_dir, FEEDS_FILE)))
-    return settings, registry
 
 
 def _cli_time(value: str | None, tz: tzinfo, flag: str) -> datetime | None:

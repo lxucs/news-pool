@@ -9,19 +9,25 @@ from helpers import read_json_file, write_run
 from newsdigest.errors import UsageError
 from newsdigest.pool import (
     Pool,
+    Window,
     build_manifest,
     commit_run,
     compute_windows,
     coverage,
+    gap_warnings,
+    limit_scale,
     load_run,
     new_run_id,
     seen_ids,
+    window_gaps,
 )
 from newsdigest.selection import Source
 
 CST = timezone(timedelta(hours=8))
 NOW = datetime(2026, 10, 21, 8, 0, tzinfo=CST)
-WINDOW_CFG = {"first_run_hours": 24, "overlap_hours": 2, "max_hours": 72}
+WINDOW_CFG = {
+    "first_run_hours": 24, "overlap_hours": 2, "max_hours": 72, "scale_hours": 24, "max_scale": 7
+}  # fmt: skip
 QBITAI = Source("qbitai", "量子位", "feed", "rss", "https://www.qbitai.com/feed")
 HN = Source("hn", "Hacker News 搜索", "search", "hn")
 
@@ -190,3 +196,33 @@ def test_commit_overwrites_orphans_from_unfinalized_runs(tmp_path: Path) -> None
     items = [_item("a", 0.8, NOW)]
     commit_run(pool, run_dir, run, items, build_manifest(run, items, {}, iso(NOW)), [])
     assert '"r9"' in existing.read_text(encoding="utf-8")
+
+
+def test_window_cut_by_max_hours_leaves_a_gap() -> None:
+    old, fresh = NOW - timedelta(days=20), NOW - timedelta(hours=20)
+    cov = {"qbitai": old, "aihot": old, "hn": fresh}
+    aihot = Source("aihot", "AIHOT", "feed", "rss", "https://aihot.example.com/feed")
+    windows, _ = compute_windows(NOW, [QBITAI, aihot, HN], "daily", cov, WINDOW_CFG)
+    gaps = window_gaps(windows, cov)
+    assert gaps == {
+        "qbitai": Window(old, NOW - timedelta(hours=72)),
+        "aihot": Window(old, NOW - timedelta(hours=72)),
+    }
+    (message,) = gap_warnings(gaps)  # 缺口相同的来源合成一条
+    assert message.startswith("window gap: qbitai, aihot covered until 2026-10-01T08:00:00+08:00")
+    assert message.endswith(
+        "start --since 2026-10-01T08:00:00+08:00 --until 2026-10-18T08:00:00+08:00"
+    )
+    # 只截掉了重叠的那一段，没有缺口
+    near = {"qbitai": NOW - timedelta(hours=71)}
+    windows, _ = compute_windows(NOW, [QBITAI], "daily", near, WINDOW_CFG)
+    assert window_gaps(windows, near) == {}
+
+
+@pytest.mark.parametrize(
+    "hours, scale",
+    [(6, 1), (26, 1), (24.2, 1), (35, 1), (37, 2), (48, 2), (72, 3), (168, 7), (24 * 20, 7)],
+)
+def test_limit_scale_rounds_the_window_to_days(hours: float, scale: int) -> None:
+    window = Window(NOW - timedelta(hours=hours), NOW)
+    assert limit_scale(window, WINDOW_CFG) == scale

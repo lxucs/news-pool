@@ -78,7 +78,8 @@ def test_thin_primaries_get_page_descriptions(
     page = parse_article_page(fixture_text("article_qbitai.html"), "https://x.example.com", CST)
     items = {i["id"]: i for i in read_json_file(run_dir / "enrich_input.json")["items"]}
     records = {r["id"]: r for r in read_json_file(run_dir / "records.json")}
-    assert items[reuters]["text"] == (page["snippet"] or records[reuters]["snippet"])
+    # 抓到的描述比原有的素材短时，不替换原有的
+    assert items[reuters]["text"] == max(page["snippet"], records[reuters]["snippet"], key=len)
     assert items[techcrunch]["text"] == records[techcrunch]["snippet"]
 
 
@@ -166,3 +167,25 @@ def test_check_notices_triage_changed_after_leads(
     capsys.readouterr()
     assert cli.main(["check", "--run", str(run_dir)]) == 0
     assert "changed after `leads`" in capsys.readouterr().out
+
+
+def test_thin_description_falls_back_to_the_body_paragraphs(
+    run_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = load_run(run_dir)
+    run["settings"]["leads"]["min_snippet_chars"] = 150
+    run["settings"]["snippet_max_chars"] = 300
+    save_run(run_dir, run)
+    bloomberg = id_for(run_dir, "bloomberg.com")  # 样例里 39 字：素材太少
+
+    def http_get(url: str, http_cfg: dict[str, Any], user_agent: str | None = None) -> Response:
+        if "bloomberg.com" in url:
+            return Response(url, 200, "", fixture_bytes("article_qbitai_body.html"))
+        raise FetchError("HTTP 403")
+
+    monkeypatch.setattr(leads, "http_get", http_get)
+    assert cli.main(["leads", "--run", str(run_dir)]) == 0
+    items = {i["id"]: i for i in read_json_file(run_dir / "enrich_input.json")["items"]}
+    text = items[bloomberg]["text"]
+    assert len(text) == 300 and text.startswith("大家熟悉的那个AI虎将")  # 截到 snippet_max_chars
+    assert read_json_file(run_dir / "leads.json")[bloomberg]["lead"] == text

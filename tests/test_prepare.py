@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -10,9 +11,11 @@ from helpers import (
     pin_clock,
     prepared_run,
     read_json_file,
+    sample_triage,
     set_fetched,
     started_run,
     write_candidates,
+    write_triage,
 )
 
 from newsdigest import cli
@@ -171,7 +174,7 @@ def test_feed_that_only_reaches_back_part_of_the_window_warns(
     assert len(warnings) == 1 and warnings[0].startswith("qbitai:")
 
 
-def test_feed_that_filled_per_source_limit_does_not_warn(
+def test_feed_deep_enough_but_over_its_limit_warns_only_about_the_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pin_clock(monkeypatch, SAMPLE_NOW)
@@ -188,15 +191,82 @@ def test_feed_that_filled_per_source_limit_does_not_warn(
             },
         ],
     )
-    run = load_run(run_dir)
-    run["settings"]["per_source_limit"] = 1  # 截断来自 profile 有意设的上限，不是订阅源
-    save_run(run_dir, run)
-    set_fetched(
-        run_dir,
-        {"qbitai": {"ok": True, "fetched": 1, "error": "", "oldest": "2026-10-20T20:00:00+08:00"}},
-    )
+    # 订阅源暴露的最早一条早于窗口起点（没有漏在订阅源那头），但窗内有 3 条超出了上限
+    fetched = {"ok": True, "fetched": 1, "error": "", "oldest": "2026-10-20T10:00:00+08:00"}
+    set_fetched(run_dir, {"qbitai": {**fetched, "over_limit": 3}})
+    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
+    (warning,) = load_run(run_dir)["warnings"]
+    assert warning.startswith("qbitai: 3 more entries in the window were left out (limit 10)")
+    # 旧的 run.json 里没有 over_limit：不提示
+    set_fetched(run_dir, {"qbitai": fetched})
     assert cli.main(["prepare", "--run", str(run_dir)]) == 0
     assert load_run(run_dir)["warnings"] == []
+
+
+def test_window_gap_warning_survives_a_rerun_of_prepare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_clock(monkeypatch, SAMPLE_NOW)
+    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
+    run = load_run(run_dir)
+    run["window_gaps"] = {
+        "qbitai": {"start": "2026-10-01T08:00:00+08:00", "end": "2026-10-18T00:00:00+08:00"}
+    }
+    save_run(run_dir, run)
+    write_candidates(run_dir, "manual", SAMPLE.read_text(encoding="utf-8"))
+    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
+    for _ in range(2):
+        assert cli.main(["prepare", "--run", str(run_dir)]) == 0
+        (warning,) = load_run(run_dir)["warnings"]
+        assert warning.startswith("window gap: qbitai covered until 2026-10-01T08:00:00+08:00")
+        assert "start --since 2026-10-01T08:00:00+08:00 --until 2026-10-18T00:00:00+08:00" in (
+            warning
+        )
+
+
+def test_triage_input_shows_how_much_text_each_item_has(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = prepared_run(tmp_path / "p", monkeypatch)
+    run = load_run(run_dir)
+    run["settings"]["triage_snippet_chars"] = 20
+    save_run(run_dir, run)
+    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
+    records = {r["id"]: r for r in read_json_file(run_dir / "records.json")}
+    items = read_json_file(run_dir / "triage_input.json")["items"]
+    assert all(i["text_chars"] == len(records[i["id"]]["snippet"]) for i in items)
+    assert any(i["text_chars"] > 20 == len(i["snippet"]) for i in items)  # 短摘要截断了，长度没截
+
+
+def test_rerunning_prepare_with_manual_rows_keeps_the_triage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 补素材的流程：triage 之后用搜索找到更多报道，写进 manual.jsonl，重跑 prepare，
+    # 只把新出现的 id 补进 triage.json。
+    run_dir = prepared_run(tmp_path / "p", monkeypatch)
+    triage = sample_triage(run_dir)
+    write_triage(run_dir, triage)
+    assert cli.main(["check", "--run", str(run_dir)]) == 0
+    assert cli.main(["leads", "--run", str(run_dir), "--no-fetch"]) == 0
+    extra = {
+        "url": "https://news.example.com/more-on-the-model",
+        "title": "OpenAI 新推理模型的更多细节",
+        "source": "某报",
+        "published_at": "2026-10-20T12:00:00+08:00",
+        "snippet": "补充报道：新模型的基准与价格细节。",
+    }
+    manual = run_dir / "candidates" / "manual.jsonl"
+    with manual.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(extra, ensure_ascii=False) + "\n")
+    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
+    new_id = id_for(run_dir, "more-on-the-model")
+    capsys.readouterr()
+    assert cli.main(["check", "--run", str(run_dir)]) == 3
+    assert f"{new_id}: missing" in capsys.readouterr().err  # 只缺新的那一条
+    triage["events"][0]["members"].append(new_id)
+    write_triage(run_dir, triage)
+    assert cli.main(["check", "--run", str(run_dir)]) == 0
+    assert capsys.readouterr().out.splitlines()[-1].startswith("[nd] next: leads --run")
 
 
 def test_rows_without_text_are_dropped_except_from_search_sources(

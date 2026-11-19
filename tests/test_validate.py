@@ -17,7 +17,13 @@ from helpers import (
 
 from newsdigest import cli
 from newsdigest.pool import load_run, save_run
-from newsdigest.validate import kept_primaries, load_context, load_enriched, require_valid_triage
+from newsdigest.validate import (
+    kept_primaries,
+    load_context,
+    load_enriched,
+    require_valid_triage,
+    triage_warnings,
+)
 
 
 @pytest.fixture
@@ -286,3 +292,33 @@ def test_missing_primary_names_the_non_object_lines(run_dir: Path) -> None:
     assert len(problems) == 1
     message = problems[0].format()
     assert "missing" in message and "enriched-1.jsonl:3" in message
+
+
+def test_check_warns_about_a_loose_scale_and_a_thin_primary(
+    run_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    triage = sample_triage(run_dir)
+    reuters, verge = id_for(run_dir, "www.reuters.com"), id_for(run_dir, "theverge.com")
+    triage["events"][0]["members"] = [reuters, verge]
+    for event in triage["events"]:
+        event["importance"] = 0.9
+    write_triage(run_dir, triage)
+    run = load_run(run_dir)
+    run["settings"]["leads"]["min_snippet_chars"] = 50
+    save_run(run_dir, run)
+    records = {r["id"]: r for r in read_json_file(run_dir / "records.json")}
+    records[reuters]["snippet"] = "短"  # primary 只有一个字，同一事件的另一篇有 63 字
+    (run_dir / "records.json").write_text(json.dumps(list(records.values())), encoding="utf-8")
+    capsys.readouterr()
+    assert cli.main(["check", "--run", str(run_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "3 events have importance >= 0.85; taxonomy.md allows at most 2 per batch" in out
+    assert f"events[0].primary {reuters}: has 1 chars of text, member {verge} has 63" in out
+    # 素材够了、尺度正常：不提示
+    for event in triage["events"]:
+        event["importance"] = 0.7
+    write_triage(run_dir, triage)
+    run["settings"]["leads"]["min_snippet_chars"] = 1
+    save_run(run_dir, run)
+    ctx = load_context(str(run_dir))
+    assert triage_warnings(ctx, require_valid_triage(ctx)) == []

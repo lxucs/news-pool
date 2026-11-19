@@ -6,6 +6,7 @@ import html
 import json
 import re
 from datetime import datetime, timezone, tzinfo
+from html.parser import HTMLParser
 from typing import Any
 from xml.etree import ElementTree
 
@@ -47,6 +48,15 @@ _WECHAT = {
     "ct": (r'var\s+ct\s*=\s*"?(\d{10})"?',),
     "desc": (r'var\s+msg_desc\s*=\s*htmlDecode\("(.*?)"\)', r'var\s+msg_desc\s*=\s*"(.*?)"'),
 }
+
+
+# 正文段落里不算文字的元素，以及没有闭合标签的元素（HTML 规范里的 void 元素）。
+_NON_TEXT_TAGS = frozenset({"script", "style", "noscript", "template", "svg"})
+_VOID_TAGS = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"}
+)
+# 正文至少有这么多段；页脚、菜单只有一两段（正文靠 JS 加载的页面里，段落最多的就是它们）。
+ARTICLE_MIN_PARAGRAPHS = 3
 
 
 class ParseError(Exception):
@@ -361,3 +371,66 @@ def parse_article_page(html_text: str, final_url: str, tz: tzinfo) -> Candidate:
         "snippet": strip_html(snippet),
         "image": meta.get("og:image", ""),
     }
+
+
+class _Paragraphs(HTMLParser):
+    """每个 `<p>` 的文字，连同它父元素的编号。容忍没闭合、错位的标签：闭合标签对不上任何打开的
+    元素就忽略，对上了就连同中间没闭合的一起关掉。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.open: list[tuple[str, int]] = []  # 还没闭合的元素：(标签, 编号)
+        self.count = 0
+        self.non_text = 0  # 身处多少层 script / style 之类里
+        self.parent = 0
+        self.text: list[str] | None = None  # 正在读的那一段
+        self.found: list[tuple[int, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in _VOID_TAGS:
+            return
+        if tag == "p" and self.text is not None:
+            self._close("p")  # <p> 不能嵌套：新的一段开始，上一段就结束了
+        self.count += 1
+        if tag == "p":
+            self.parent = self.open[-1][1] if self.open else 0
+            self.text = []
+        elif tag in _NON_TEXT_TAGS:
+            self.non_text += 1
+        self.open.append((tag, self.count))
+
+    def handle_endtag(self, tag: str) -> None:
+        if any(name == tag for name, _ in self.open):
+            self._close(tag)
+
+    def handle_data(self, data: str) -> None:
+        if self.text is not None and not self.non_text:
+            self.text.append(data)
+
+    def _close(self, tag: str) -> None:
+        while self.open:
+            name, _ = self.open.pop()
+            if name == "p" and self.text is not None:
+                self.found.append((self.parent, " ".join("".join(self.text).split())))
+                self.text = None
+            elif name in _NON_TEXT_TAGS:
+                self.non_text -= 1
+            if name == tag:
+                return
+
+
+def article_text(html_text: str) -> str:
+    """文章页的正文：父元素相同的 `<p>` 归为一组，取文字最多的那一组。正文的各段通常是同一个元素的
+    子元素；菜单、导语框、相关文章、页脚里的段落各在各的父元素下，凑不到一起。那一组不到
+    ARTICLE_MIN_PARAGRAPHS 段时就当没有正文，返回空串。"""
+    parser = _Paragraphs()
+    parser.feed(html_text)
+    parser.close()
+    groups: dict[int, list[str]] = {}
+    for parent, text in parser.found:
+        if text:
+            groups.setdefault(parent, []).append(text)
+    if not groups:
+        return ""
+    best = max(groups.values(), key=lambda texts: sum(len(t) for t in texts))
+    return " ".join(best) if len(best) >= ARTICLE_MIN_PARAGRAPHS else ""

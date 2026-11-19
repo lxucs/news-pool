@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from .adapters import WSCN_SOURCE_NAME
-from .config import PROFILE_CONFIG, Feed
+from .config import FEEDS_FILE, PROFILE_CONFIG, Feed, load_feeds, load_settings, resource_path
 from .errors import UsageError
 
 GROUP_RSS = "rss"
@@ -38,6 +40,18 @@ def build_registry(feeds: list[Feed]) -> dict[str, Source]:
     for feed in feeds:
         registry[feed.id] = Source(feed.id, feed.name, KIND_FEED, "rss", feed.url, feed.enabled)
     return registry
+
+
+def load_profile(profile_dir: Path) -> tuple[dict[str, Any], dict[str, Source]]:
+    """profile 的设置，以及它的来源注册表。"""
+    settings = load_settings(profile_dir)
+    return settings, build_registry(load_feeds(resource_path(profile_dir, FEEDS_FILE)))
+
+
+def source_queries(settings: dict[str, Any], source: Source) -> list[str]:
+    """没给 `--query` 时检索源用的 query：它那一节设置里的 `queries`，没有就用 profile 的。"""
+    own = (settings.get(source.adapter) or {}).get("queries") or []
+    return list(own or settings["queries"])
 
 
 def parse_id_list(text: str | None) -> list[str] | None:

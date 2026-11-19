@@ -127,6 +127,8 @@ def test_builtin_categories_tags_and_tiers() -> None:
         ({"per_source_limit": "50"}, "`per_source_limit` must be a number"),
         ({"tz": 8}, "`tz` must be a string"),
         ({"sources": "rss"}, "`sources` must be a list"),
+        ({"hn": {"queries": "LLM"}}, "`hn.queries` must be a list"),
+        ({"gnews": {"queries": ["", "AI"]}}, "`gnews.queries` must be a list of non-empty"),
     ],
 )
 def test_settings_types_follow_defaults(tmp_path: Path, extra: dict, message: str) -> None:

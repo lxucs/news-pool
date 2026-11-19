@@ -32,8 +32,10 @@ from .paths import viewer_hint
 from .pool import (
     STAGE_FETCHED,
     STAGE_PREPARED,
+    Window,
     build_manifest,
     commit_run,
+    gap_warnings,
     open_run,
     pool_of,
     require_open,
@@ -214,8 +216,9 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     stats["new"] = len(fresh)
     over_cap_warning = (
         [
-            f"{stats['over_cap']} candidates over max_candidates were not triaged; "
-            "raise max_candidates or run more often"
+            f"{stats['over_cap']} candidates over max_candidates (the oldest) were not triaged; "
+            "raise max_candidates, run more often, or split a long range into shorter runs "
+            "with --since/--until"
         ]
         if stats["over_cap"]
         else []
@@ -224,7 +227,12 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     write_json_atomic(run_dir / RECORDS_FILE, fresh)
     write_json_atomic(run_dir / TRIAGE_INPUT_FILE, _triage_input(run, fresh))
     run["stats"] = stats
-    run["warnings"] = _truncation_warnings(run) + over_cap_warning
+    # 每次都从头算：`prepare` 可以重跑（比如补写了 manual.jsonl 之后）。
+    gaps = {
+        sid: Window(from_iso(g["start"]), from_iso(g["end"]))
+        for sid, g in (run.get("window_gaps") or {}).items()
+    }
+    run["warnings"] = gap_warnings(gaps) + _truncation_warnings(run) + over_cap_warning
     run["stage"] = STAGE_PREPARED
     save_run(run_dir, run)
     for message in run["warnings"]:
@@ -293,6 +301,7 @@ def _triage_input(run: dict[str, Any], fresh: list[dict[str, Any]]) -> dict[str,
                 "lang": r["lang"],
                 "published_at": r["published_at"],
                 "snippet": r["snippet"][:n],
+                "text_chars": len(r["snippet"]),
                 "related_only": related_only(r),
             }
             for r in fresh
@@ -307,21 +316,25 @@ def related_only(record: dict[str, Any]) -> bool:
 
 
 def _truncation_warnings(run: dict[str, Any]) -> list[str]:
-    """订阅源只提供最新的若干条；这些条目覆盖不到时间窗起点时，中间发布的内容就丢了。
-    取满了 per_source_limit 条的来源不提示：那是 profile 有意设的上限。"""
+    """订阅源漏掉的条目：订阅源只暴露最新的若干条，最早一条比时间窗起点还新时，中间发布的就抓不到；
+    时间窗内的条目超过这个来源的上限时，多出来的没有交给 triage（每日运行之后也不会再抓）。"""
     out: list[str] = []
     fetch = run.get("fetch") or {}
-    limit = int(run["settings"]["per_source_limit"])
     for sid, info in run["sources"].items():
         result = fetch.get(sid) or {}
-        if info.get("kind") != KIND_FEED or not result.get("ok") or not result.get("oldest"):
+        if info.get("kind") != KIND_FEED or not result.get("ok"):
             continue
-        if int(result.get("fetched", 0)) >= limit:
-            continue
-        if from_iso(result["oldest"]) > from_iso(info["start"]):
+        if result.get("oldest") and from_iso(result["oldest"]) > from_iso(info["start"]):
             out.append(
                 f"{sid}: its oldest entry ({result['oldest']}) is newer than the window start "
                 f"({info['start']}); the feed only exposes its latest entries, so earlier items "
                 "were missed"
+            )
+        over = int(result.get("over_limit", 0))
+        if over:
+            limit = info.get("limit", run["settings"]["per_source_limit"])
+            out.append(
+                f"{sid}: {over} more entries in the window were left out (limit {limit}); "
+                "raise per_source_limit in the profile to keep them"
             )
     return out

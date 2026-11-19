@@ -133,7 +133,8 @@ flowchart LR
 ```
 
 - **Feeds**: RSS / Atom (each example profile ships its own list) and 华尔街见闻 (Wallstreetcn). **Search**: Google News, using your queries; Hacker News and GDELT are supported but off by default.
-- **No text, no summary.** Feed entries without any text are skipped, and each source contributes only its latest 10 entries (`per_source_limit`, adjustable). Google News results carry only a headline, so they mostly add other coverage of the same event; a story only Google News has, with no text to be found, is left out.
+- **No text, no summary.** Feed entries without any text are skipped, and each source contributes only its latest 10 entries within the window (`per_source_limit`, adjustable); you are told when more were left out. Google News results carry only a headline, so they mostly add other coverage of the same event; a story only Google News has, with no text to be found, is left out.
+- **Past news on request.** Ask for "AI news from Oct 28 to Nov 16" or "last week's news": when the window is longer than a day and a half, that run raises each source's entry limit automatically. Feeds only expose their latest entries, so past news comes mostly from search sources such as Google News and Hacker News. If you haven't run it for so long that a daily run can't cover the gap, the agent tells you and gives the command to fetch it.
 - `nd.py check` validates every file the agent writes, entry by entry. It names the entry and field that is wrong and what it expected, and the agent fixes it.
 - The pool is append-only and the reader never writes to it (its own data lives in `<pool>/viewer/`). The pool format is the only interface between collecting and reading.
 
@@ -141,7 +142,7 @@ flowchart LR
 
 News is the work of journalists and publishers. news-pool helps you find and present:
 
-- **The reader never shows the original text.** Each story shows its original headline plus a Chinese summary and key points that the agent writes in its own words. Article bodies are never extracted, stored or displayed.
+- **The reader never shows the original text.** Each story shows its original headline plus a Chinese summary and key points that the agent writes in its own words. Article text from feeds or from the original page serves only as material for the agent's summary (the page is read only when the feed gives too little text). It stays in the run's working directory, never goes into the pool's entries, and the reader never shows it.
 - **Every story links to the original.** "阅读原文" (read the original) opens the publisher's page, and the other coverage of the same event links to each outlet's own page.
 - **No circumvention.** No logins, no cookies, and no getting around captchas or paywalls. Traffic is light, too: usually one run a day, one request per feed per run, with spacing between requests to rate-limited APIs such as GDELT.
 - **For personal reading.** The pool lives on your own machine. If you publish digests, stick to headlines, your own summaries and links to the originals, and follow each source's terms of use.

@@ -21,7 +21,7 @@ from .files import (
     read_json,
     write_json_atomic,
 )
-from .pool import STAGE_PREPARED, open_run, require_open, require_stage
+from .pool import STAGE_LEADS, STAGE_PREPARED, open_run, require_open, require_stage
 from .prepare import RECORDS_FILE, TRIAGE_INPUT_FILE
 
 TRIAGE_FILE = "triage.json"
@@ -39,6 +39,9 @@ SUMMARY_MAX_CHARS = 60
 SYNOPSIS_MAX_CHARS = 250
 KEY_POINTS = 3
 MAX_TAGS = 10
+# taxonomy.md 的尺度：同批次 importance ≥ 0.85 的「重大」事件最多 1–2 个。
+MAJOR_IMPORTANCE = 0.85
+MAX_MAJOR_EVENTS = 2
 
 
 def register(sub: argparse._SubParsersAction) -> None:
@@ -167,6 +170,35 @@ def check_triage(
         if rid not in counts:
             bad(rid, "", "missing; put it in an event's members or in drop")
     return (Triage(events, list(raw_drop)) if not problems else None), problems
+
+
+def triage_warnings(ctx: RunContext, triage: Triage) -> list[str]:
+    """不阻断的提示：打分的尺度偏松；保留的事件里，primary 的正文比同一事件的另一篇少得多。"""
+    out: list[str] = []
+    major = [e for e in triage.events if e["importance"] >= MAJOR_IMPORTANCE]
+    if len(major) > MAX_MAJOR_EVENTS:
+        out.append(
+            f"{len(major)} events have importance >= {MAJOR_IMPORTANCE}; taxonomy.md allows at "
+            f"most {MAX_MAJOR_EVENTS} per batch, so the scale is too loose: lower it a notch"
+        )
+    thin = int(ctx.run["settings"]["leads"]["min_snippet_chars"])
+
+    def chars(rid: str) -> int:
+        return len(ctx.records[rid]["snippet"])
+
+    for i, event in enumerate(triage.events):
+        pid = event["primary"]
+        if event["importance"] < ctx.min_importance or chars(pid) >= thin:
+            continue
+        others = [m for m in event["members"] if m != pid and m not in ctx.related_only]
+        fuller = max(others, key=chars, default=None)
+        if fuller is not None and chars(fuller) >= thin:
+            out.append(
+                f"events[{i}].primary {pid}: has {chars(pid)} chars of text, member {fuller} has "
+                f"{chars(fuller)}; make the fuller one the primary unless it is a roundup or an "
+                "opinion piece"
+            )
+    return out
 
 
 def _check_event(
@@ -447,7 +479,10 @@ def cmd_check(args: argparse.Namespace) -> int:
         f"(importance >= {ctx.min_importance}), {len(triage.drop)} dropped"
     )
     enrich_input = ctx.run_dir / ENRICH_INPUT_FILE
-    if not enrich_input.is_file():
+    # 重跑过 `prepare`（比如补写了 manual.jsonl）之后，阶段退回 prepared，旧的 enrich_input 作废。
+    if not enrich_input.is_file() or ctx.run.get("stage") != STAGE_LEADS:
+        for message in triage_warnings(ctx, triage):  # 还没开始写摘要，这时改 triage 最省事
+            warn(message)
         clear_problems(ctx)
         say(f"next: leads --run {ctx.run_dir}")
         return 0

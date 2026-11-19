@@ -5,7 +5,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from helpers import SAMPLE_NOW, pin_clock, started_run
+from helpers import SAMPLE_NOW, pin_clock, started_run, write_run
 
 from newsdigest import cli
 from newsdigest.status import next_step
@@ -74,3 +74,22 @@ def test_abandon_hides_a_run_and_refuses_finalized_ones(
     run["status"] = "finalized"
     (run_dir / "run.json").write_text(json.dumps(run), encoding="utf-8")
     assert cli.main(["abandon", "--run", str(run_dir)]) == 1
+
+
+def test_status_notes_the_gap_a_daily_run_would_leave(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pool = tmp_path / "p"
+    pin_clock(monkeypatch, SAMPLE_NOW)
+    assert cli.main(["init", "--pool", str(pool)]) == 0
+    last = SAMPLE_NOW - timedelta(days=10)
+    window = ((last - timedelta(hours=24)).isoformat(), last.isoformat())
+    write_run(pool, "20261001-000000", sources={"qbitai": window}, fetch_ok={"qbitai": True})
+    out = _status(["--pool", str(pool)], capsys)
+    assert (
+        "note: a daily run now would skip 2026-10-11T00:00:00+08:00 .. 2026-10-18T00:00:00+08:00 "
+        "for qbitai" in out
+    )
+    assert "start --since 2026-10-11T00:00:00+08:00 --until 2026-10-18T00:00:00+08:00" in out
+    pin_clock(monkeypatch, last + timedelta(hours=30))  # 隔了不到 max_hours：没有缺口
+    assert "note: a daily run now would skip" not in _status(["--pool", str(pool)], capsys)

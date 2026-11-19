@@ -1,19 +1,22 @@
-"""status / abandon：新闻池的现状，以及每个未完成的运行下一步该做什么。"""
+"""status / abandon：新闻池的现状（包括现在做每日运行会不会留下缺口），以及每个未完成的运行
+下一步该做什么。"""
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from . import clock
-from .config import PROFILE_CONFIG, load_settings
+from .config import PROFILE_CONFIG
 from .console import say
 from .errors import UsageError
 from .files import read_json
 from .normalize import from_iso, parse_tz
 from .paths import init_hint, resolve_pool
 from .pool import (
+    KIND_DAILY,
     MANIFEST_FILE,
     STAGE_FETCHED,
     STAGE_LEADS,
@@ -23,10 +26,15 @@ from .pool import (
     STATUS_FINALIZED,
     STATUS_STARTED,
     Pool,
+    backfill_args,
+    compute_windows,
     coverage,
+    group_gaps,
     open_run,
     save_run,
+    window_gaps,
 )
+from .selection import Source, load_profile, select_sources, unknown_ids
 from .validate import ENRICH_INPUT_FILE, TRIAGE_FILE
 
 
@@ -93,8 +101,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         say("profile: missing")
         say(f"next: {init_hint()}")
         return 0
-    settings = load_settings(pool.profile_dir)
+    settings, registry = load_profile(pool.profile_dir)
     say(f"profile: {settings['name']}: {settings['interests']}")
+    now = clock.now(parse_tz(settings["tz"]))
     runs = pool.runs()
     cov = coverage([run for _, run in runs])
     if cov:
@@ -102,6 +111,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "covered until: "
             + ", ".join(f"{sid} {t.isoformat()}" for sid, t in sorted(cov.items()))
         )
+        _gap_notes(settings, registry, cov, now)
     finalized = [(d, r) for d, r in runs if r.get("status") == STATUS_FINALIZED]
     if finalized:
         last_dir, last = finalized[-1]
@@ -110,7 +120,6 @@ def cmd_status(args: argparse.Namespace) -> int:
         say(f"last finalized run: {last['run_id']} ({last['kind']}, {count} items)")
     else:
         say("no finalized runs yet")
-    now = clock.now(parse_tz(settings["tz"]))
     limit = float(settings["resume_hours"])
     for run_dir, run in runs:
         if run.get("status") != STATUS_STARTED:
@@ -124,6 +133,24 @@ def cmd_status(args: argparse.Namespace) -> int:
         say(f"unfinished: {run_dir} stage={run.get('stage')} age={age:.1f}h {label}")
         say(f"  next: {next_step(run_dir, run)}")
     return 0
+
+
+def _gap_notes(
+    settings: dict[str, Any], registry: dict[str, Source], cov: dict[str, datetime], now: datetime
+) -> None:
+    """现在开始一次每日运行会不会留下缺口（见 pool.window_gaps）：要在 `start` 之前告诉用户。"""
+    configured = settings["sources"]
+    unknown = set(unknown_ids(configured, registry))  # `start` 会报错，这里不管
+    sources = select_sources([t for t in configured if t not in unknown], None, None, registry)
+    windows, _ = compute_windows(now, sources, KIND_DAILY, cov, settings["window"])
+    max_hours = float(settings["window"]["max_hours"])
+    for sids, gap in group_gaps(window_gaps(windows, cov)):
+        say(
+            f"note: a daily run now would skip {gap.start.isoformat(timespec='seconds')} .. "
+            f"{gap.end.isoformat(timespec='seconds')} for {', '.join(sids)} (daily windows reach "
+            f"back at most window.max_hours = {max_hours:g}h); to fetch that span as well, also "
+            f"run: start {backfill_args(gap)}"
+        )
 
 
 def cmd_abandon(args: argparse.Namespace) -> int:

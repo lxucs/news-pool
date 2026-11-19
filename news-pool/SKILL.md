@@ -2,7 +2,7 @@
 name: news-pool
 slug: news-pool
 displayName: 新闻池
-version: 3.0.0
+version: 3.1.0
 description: 每日新闻的收集和阅读：从订阅源（RSS、华尔街见闻）和检索源（Google News、Hacker News、GDELT）抓取新闻，由你筛选、聚类、打分并写中文摘要，存进本地新闻池（默认 ~/.news-pool），在浏览器里阅读、搜索、星标、写笔记、整理收藏夹。用户说"抓今天的新闻""每日新闻""看看最近关于 X 的新闻""只跑量子位和 HN""把这几个链接收进来"，或者"打开新闻""打开阅读器""看看收进来的新闻""看我的收藏 / 笔记"时使用。
 ---
 
@@ -35,7 +35,10 @@ status → start → fetch → prepare → 你写 triage.json → check → lead
    - 提示没有 profile → 先问用户关注什么，再挑最接近的示例：`nd.py init --example <名字>`。示例有 `ai-zh`（AI，默认）、`finance-zh`（财经）、`games-zh`（游戏）、`dev-zh`（软件开发与开源）、`science-zh`（科学）。然后按用户的话改 `<pool>/profile/config.json` 里的 `interests`（一段话：要什么、不要什么）和 `queries`（检索词列表）。
    - 哪个示例都不接近（比如体育、新能源车）：用默认示例，改好 interests 和 queries，再把 profile 里 `feeds.json` 换成这个领域的订阅源：用户给的 RSS 地址，或者（你有搜索工具时）你找到的、这个领域的媒体的 RSS 地址。只靠 Google News 不够：它的条目没有正文，只有它报道的新闻写不了摘要，会被丢掉。
    - 有标 `resumable` 的未完成运行 → 告诉用户，然后从它的 `next:` 接着做，后续命令都用 `--run <那个目录>`。标 `stale` 的不用管，或者 `nd.py abandon --run <目录>`。
-1. **开始**：`nd.py start [参数]`，记下输出里的运行目录 `<run>`，最后汇报时要告诉用户。参数见下一节。如果你知道自己的模型名，加 `--model "<你的模型名>"`（会记进每条新闻）。
+   - 有 `note: a daily run now would skip …` → 上次每日运行太久以前了：每日运行最多往回看 `window.max_hours`（默认 72 小时），中间那一段这次抓不到，之后也不会再抓。照常做这次运行，汇报时告诉用户漏了哪一段，并说可以补抓（见「回补漏掉的时间段」）。
+1. **开始**：`nd.py start [参数]`，记下输出里的运行目录 `<run>`，最后汇报时要告诉用户。参数见下一节。如果你知道自己的模型名，加 `--model "<你的模型名>"`（会记进每条新闻）。输出里的两种提示要转告用户：
+   - `long window: limits raised up to x3 for this run only (…)`：时间窗长于一天半，这次运行自动放大了每个来源的条数上限（时间窗按 `window.scale_hours`（默认 24）小时折算成倍数，四舍五入，最多 `window.max_scale`（默认 7）倍），只对这次有效，profile 不变。
+   - `warning: window gap: … To fetch it, start another daily run: start --since … --until …`：同上一步的 note，这就是补抓那一段的参数。
 2. **抓取**：`nd.py fetch --run <run>`（有用户给的链接时加 `--links <文件>`）。
 3. **预处理**：`nd.py prepare --run <run>`。输出 `no new candidates` 时本次运行已经结束（空摘要），跳到第 8 步。
 4. **筛选 / 聚类 / 打分**（你做）：读 `<run>/triage_input.json` 和 `<skill_dir>/references/taxonomy.md`，写 `<run>/triage.json`，然后 `nd.py check --run <run>`。
@@ -51,17 +54,27 @@ status → start → fetch → prepare → 你写 triage.json → check → lead
 | 没有特别要求（"抓今天的新闻"） | 不加参数：每日运行，用 profile 的 interests 和 queries |
 | 点名来源："只跑量子位和 HN"、"不要 cnBeta" | 先 `nd.py sources` 查 id，再 `--only qbitai,hn` 或 `--skip cnbeta`。名字对不上、或对上多个 → 问用户 |
 | 一个话题："最近关于 Sora 的新闻" | `--query "Sora"`（可以重复 `--query` 给几种检索说法）加 `--focus "OpenAI Sora 视频模型的进展与评价"`：这是临时运行（adhoc）。Google News 的条目没有正文，大多会在 `leads` 之后被丢掉；你有搜索工具时，再用它找相关报道写进 `manual.jsonl`（见下文），结果会好得多 |
-| 时间："过去三天" | `--hours 72`，或 `--since 2026-10-18T00:00+08:00` |
+| 时间："过去三天"、"上周的新闻" | `--hours 72`、`--hours 168`，或 `--since 2026-10-18T00:00+08:00` |
+| 日期范围："10 月 28 日到 11 月 16 日的 AI 新闻" | `--since 2026-10-28 --until 2026-11-17`：`--until` 是不含的终点，所以写最后一天的下一天；只写日期就是当地 0 点。有话题时再加 `--query` / `--focus`（临时运行），没有话题就是按 profile 的每日运行。见下面「回补漏掉的时间段」 |
 | 只收录给定的链接："把这几篇收进来" | 临时运行：`start --only none --focus "收录用户给的这些链接"`；把链接逐行写进一个文本文件，再 `fetch --run <run> --links <文件>`。页面没有描述的链接直接跳过，没有发布时间的会被 `prepare` 丢弃（`fetch` 都会警告），微信链接常被验证码页拦下并跳过 |
 
 - `fetch` 警告某个链接没有发布时间时，自己打开那个页面。页面上能看到日期，就在 `prepare` 之前，把这个链接按下面 `manual.jsonl` 那条的格式写成 `<run>/candidates/manual.jsonl` 里的一行，`published_at` 填你看到的日期，`snippet` 写页面上的摘要或导语（日期要落在本次运行的时间窗内，否则 `prepare` 会按窗口外丢弃；链接较旧时，`start` 就要用 `--hours` 或 `--since` 放宽）。哪里都看不到日期就问用户，不要编造。
-- 检索源（`gnews`、`hn`、`gdelt`）每条 query 单独请求，每条最多取 `per_query_limit` 条（默认 10，query 越多总量越大）；`hn` 只要至少 `hn.min_points` 分（默认 10）的帖子。订阅源（各 RSS、`wscn`）不接受 query，丢掉没有正文的条目后取最新的 `per_source_limit` 条（默认 10），由你在 triage 里按标准筛。
+- 检索源（`gnews`、`hn`、`gdelt`）每条 query 单独请求，每条最多取时间窗内的 `per_query_limit` 条（默认 10，query 越多总量越大）；`hn` 只要至少 `hn.min_points` 分（默认 10）的帖子。订阅源（各 RSS、`wscn`）不接受 query，丢掉没有正文的条目后取时间窗内最新的 `per_source_limit` 条（默认 10），由你在 triage 里按标准筛。时间窗超过一天时，这两个上限在这次运行里自动放大（见第 1 步的 `long window`）。时间窗内的条目超过上限时，`prepare` 会提示 `… more entries in the window were left out`；汇报时告诉用户，常这样的话建议用户调大 profile 里的 `per_source_limit`。
 - 临时运行不推进各来源的时间窗，也只把**保留的**条目记为已处理，所以不会影响之后的每日运行。
 - 如果你的 harness 有搜索工具、你也用它找到了新闻：在 `prepare` 之前，按 `{"url": …, "title": …, "source": …, "published_at": …, "snippet": …}` 一行一个写进 `<run>/candidates/manual.jsonl`。没有可信发布时间的不要写，不要猜时间；`snippet` 必填，没有的行会被 `prepare` 丢掉。每行必须是完整的一行 JSON（不要美化换行）；有读不了的行时 `prepare` 退出码 3 并列出 文件:行:列，改好后重跑 `prepare`。
 
+### 回补漏掉的时间段
+
+用户要过去某一段的新闻（"10 月 28 日到 11 月 16 日"），或者 `start` / `status` 提示了 `window gap`：
+
+- 没有话题：`start --since <起点> --until <终点>`（`window gap` 提示里给的就是这两个值）。这是一次每日运行，按 profile 的 interests 筛，但时间窗在过去，不改变各来源的覆盖终点，之后的每日运行照常。
+- 有话题：再加 `--query` / `--focus`，就是一次临时运行。
+- 订阅源只暴露最新的若干条，补不回几天以前的：`prepare` 会对每个订阅源提示 `its oldest entry … is newer than the window start`，这是预期的，不用重试。过去的新闻主要来自检索源，它们都按这段时间检索：`gnews`（中文覆盖好）、`hn`，以及只支持最近 3 个月的 `gdelt`。所以回补时要带上检索源（例如 `--only gnews,hn`，或 profile 的默认来源）。注意 Google News 只有标题、写不了摘要：只靠它回补，triage 之后几乎什么都留不下。你有搜索工具时，把它的标题当线索，搜到原文报道后写进 `manual.jsonl`（在 `prepare` 之前，或者之后按「写 enriched-*.jsonl」最后一条的办法补），这些才是能写摘要的 primary；`hn` 的条目 `leads` 会去原文页面抓正文。
+- 时间窗很长时候选会很多；`prepare` 提示超过 `max_candidates` 时，把时间段拆成几次运行（每次几天），而不是调大上限一次读完。
+
 ## 写 triage.json（第 4 步）
 
-`triage_input.json` 里有：`criterion`（本次的筛选标准：每日运行是 profile 的 interests，临时运行是 focus）、`categories`（可选的类别）、`min_importance`、`items`（每条的 id、标题、来源、tier、语言、时间、短摘要 `snippet`、`related_only`）。
+`triage_input.json` 里有：`criterion`（本次的筛选标准：每日运行是 profile 的 interests，临时运行是 focus）、`categories`（可选的类别）、`min_importance`、`items`（每条的 id、标题、来源、tier、语言、时间、短摘要 `snippet`（截到 120 字）、`text_chars`（这条实际有多少字正文，写摘要时 primary 就用这些）、`related_only`）。
 
 ```json
 {"events": [{"primary": "id1", "members": ["id1", "id2"], "category": "AI",
@@ -72,12 +85,15 @@ status → start → fetch → prepare → 你写 triage.json → check → lead
 
 - **每个 id 恰好出现一次**：要么在某个 event 的 `members` 里，要么在 `drop` 里。漏掉、多出、重复都会被 `check` 拒绝。id 一律从 `items` 的 `id` 字段原样复制（12 位十六进制串），不是条目的序号；为了方便自己看给条目编了号的，写文件时要换回 id。
 - 与 `criterion` 无关的、软文、没有实质信息的 → `drop`。例外：只收录用户给定链接的运行里，除非链接明显打不开或内容为空，每条都保留（保留的链接也要 `importance` ≥ `min_importance`，否则不会落盘）。
-- 报道同一件事的条目归进同一个 event；`primary` 选信息最完整、来源最权威（tier 数字越小越权威）的那条，**有 `snippet` 的优先**（primary 没有正文、`leads` 也抓不到时，整个事件会被丢掉）；只有一篇也是一个 event。
+- 报道同一件事的条目归进同一个 event；`primary` 选信息最完整、来源最权威（tier 数字越小越权威）的那条，**`text_chars` 多的优先**（primary 没有正文、`leads` 也抓不到时，整个事件会被丢掉）；只有一篇也是一个 event。
+- **拼盘不当 primary**：早报、日报、周报、"今日要闻"，以及标题里用分号、顿号串起几件不相干的事的稿子（"英伟达停供 H200；宗馥莉大规模动刀；英特尔再裁员"）。它们只能当某个单一事件的 member（里面确实讲了这件事时），否则 `drop`。一个事件没有别的报道、只有拼盘提到时，宁可 `drop`。
+- **一个事件只讲一件事**：同一主体的不同动作分成不同的事件。例如"英伟达 CEO 变动"、"英伟达停止向中国供应 H200"、"美国收紧对五国的 AI 芯片出口"是三个事件，不要因为都和英伟达有关就合在一起。分组的判据见 `references/taxonomy.md` 的「同一事件」。
 - `related_only: true` 的条目是 Google News 的标题：没有正文，`leads` 也抓不到，**不能当 primary**。能归进某个有正文报道的事件，就作为它的 member（阅读器里显示为同一事件的其他报道）；归不进去的直接放进 `drop`，不用打分，因为全是这种条目的事件在 `leads` 之后一定被丢掉。事件里还有别的 member 时选它当 primary，`check` 会报错。
 - `category` 只能用 `categories` 里的 `name`；`importance` 和 `novelty` 取 0–1；`sentiment` 取 `positive` / `neutral` / `negative`；三个 flag 是 true / false，可省略（默认 false）。
 - 先通读全部再统一打分，尺度见 `references/taxonomy.md`（**必读**）。importance 低于 `min_importance` 的事件不会落盘。
 - **打分不用想太多。** `importance`、`novelty`、`sentiment` 和三个 flag 凭第一印象给就行，不要逐条反复斟酌：它们只用来排序和筛掉不重要的，差 0.05 没有区别。把精力留给分组（哪些报道是同一件事）和摘要。
 - 文件里只写这个 JSON（可以用 json 代码围栏包起来），不要写别的文字。
+- `check` 通过时可能带两种 `warning:`：重大事件（importance ≥ 0.85）超过 2 个，说明尺度偏松，整体下调一档；某个 primary 的正文比同一事件的另一篇少得多，换那篇当 primary（除非它是拼盘或评论）。改好再 `check`；这一步改 triage 最省事，写了摘要之后再改就要重跑 `leads`。
 
 ## 写 enriched-*.jsonl（第 6 步）
 
@@ -87,7 +103,7 @@ status → start → fetch → prepare → 你写 triage.json → check → lead
 {"id": "id1", "title_zh": "中文标题", "summary": "一句话说清发生了什么", "synopsis": "一段话展开：发生了什么、关键数字、目前进展或后续", "key_points": ["要点1", "要点2", "要点3"], "why_it_matters": "为什么值得看", "tags": ["大模型", "MoE"], "region": "US", "entities": {"companies": ["OpenAI"], "people": [], "products": []}, "confidence": 0.9}
 ```
 
-- 必填：`id`、`summary`、`synopsis`、`key_points`。`title_zh_required` 为 true（原文不是中文）时还必须写 `title_zh`：译成通顺的中文，专有名词保留原文。中文原文不用写 `title_zh`。
+- 必填：`id`、`summary`、`synopsis`、`key_points`。`title_zh_required` 为 true（原文不是中文）时还必须写 `title_zh`：译成通顺的中文，专有名词保留原文。中文原文一般不用写 `title_zh`；原标题不适合展示时（几件事串在一起、标题党、看不出说的是什么），写一个只讲这个事件的 `title_zh`，阅读器展示它，原标题照样保留在条目里。
 - `summary` 一句话，≤ 60 字；`key_points` 3 条，每条 ≤ 30 字，只写事实和数字。素材里没有的事实不要编。
 - `synopsis` 一段话展开细节（发生了什么、关键数字、现状或后续），软目标 ≤ 250 字，同样不编造。
 - `summary`、`synopsis`、`key_points`、`why_it_matters` 都用你自己的话概括，不要整句照抄素材：阅读器只展示你写的内容，原文请读者点链接去原站看。
@@ -95,6 +111,7 @@ status → start → fetch → prepare → 你写 triage.json → check → lead
 - `region` 取 `CN` / `US` / `EU` / `JP` / `GLOBAL`，判断不了就写空字符串。
 - `confidence`（0–1）：你对这条摘要有多大把握。
 - 这一步只写内容，不改 triage 的判断。
+- **素材还是太少**（`text` 只有一两句、写出来只能是"信息不足"）：你有搜索工具时，先找这件事的其他报道，按上文 `manual.jsonl` 的格式追加到 `<run>/candidates/manual.jsonl`，然后重跑 `prepare`；`check` 会列出新出现的 id（`missing`），把它们加进对应事件的 `members`（素材最多的那篇改当 `primary`），再 `check` → `leads` → 写摘要。已有的 id 不变，triage 不用重写。没有搜索工具就照素材写，`confidence` 给低一些。
 
 ## check 报错怎么修
 
@@ -146,6 +163,7 @@ status → start → fetch → prepare → 你写 triage.json → check → lead
 
 - 新闻池：`--pool` > 环境变量 `NEWS_POOL_DIR` > `~/.news-pool`。profile 在 `<pool>/profile/`：
   - `config.json`：`interests`（必填）、`queries`、`sources`，以及 `references/defaults.json` 里的任何键（例如 `min_importance`、`window`、`per_source_limit`、`per_query_limit`）。
+  - 某个检索源要用别的检索词时，写进它那一节的 `queries`，例如 Hacker News 几乎只有英文帖子：`"hn": {"queries": ["LLM", "AI agent"]}`。没写的检索源用 profile 的 `queries`；`start --query` 给了检索词时，所有检索源都用它。
   - 可选的 `feeds.json`、`tags.txt`、`source_tiers.json`、`categories.json`：放进 profile 就替换内置的同名文件。
 - 用户想加订阅源：写进 `<pool>/profile/feeds.json`，格式见 `references/sources.md` 的「订阅源维护」。微博、B 站、知乎这类没有 RSS 的站点，见同一文件的 RSSHub 一节。
 - 订阅源列表：`references/feeds.json`。各来源的接口细节：`references/sources.md`。

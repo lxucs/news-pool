@@ -20,6 +20,8 @@ TAGS_FILE = "tags.txt"
 TIERS_FILE = "source_tiers.json"
 CATEGORIES_FILE = "categories.json"
 RESOURCE_FILES = (FEEDS_FILE, TAGS_FILE, TIERS_FILE, CATEGORIES_FILE)
+# 检索式 adapter；defaults.json 里各有一节设置，其中的 `queries` 非空时替换 profile 的 queries。
+SEARCH_ADAPTERS = ("gnews", "hn", "gdelt")
 
 # 命令行赋予了特殊含义的词；订阅源不能用它们作 id。
 RESERVED_SOURCE_IDS = frozenset({"rss", "none", "wscn", "gnews", "hn", "gdelt", "links", "manual"})
@@ -97,6 +99,9 @@ def _settings_problems(s: dict[str, Any]) -> list[str]:
         problems.append("`interests` must be a non-empty string describing what to keep")
     if not _str_list(s.get("queries")):
         problems.append("`queries` must be a list of non-empty strings")
+    for adapter in SEARCH_ADAPTERS:
+        if not _str_list((s.get(adapter) or {}).get("queries", [])):
+            problems.append(f"`{adapter}.queries` must be a list of non-empty strings")
     if not _str_list(s.get("sources")):
         problems.append("`sources` must be a list of source ids")
     try:

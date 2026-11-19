@@ -1,4 +1,5 @@
-"""leads：为文本太少的保留 primary 抓取页面描述；写出 enrich_input.json。
+"""leads：为文本太少的保留 primary 抓取原文页面的描述，描述也太短时读页面上的正文段落；写出
+enrich_input.json。抓到的文字只作为 agent 写摘要的素材，留在运行目录里，不进条目，阅读器也不展示。
 抓了也没有正文的事件记进 enrich_input.json 的 `no_text`，不写摘要、不落盘。"""
 
 from __future__ import annotations
@@ -8,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import tzinfo
 from typing import Any
 
-from .adapters import parse_article_page
+from .adapters import article_text, parse_article_page
 from .console import say
 from .files import write_json_atomic
 from .net import FetchError, http_get
@@ -36,16 +37,17 @@ def cmd_leads(args: argparse.Namespace) -> int:
     cfg = settings["leads"]
     tz = parse_tz(settings["tz"])
     kept = sorted(triage.kept(ctx.min_importance), key=lambda e: -e["importance"])
+    min_chars = int(cfg["min_snippet_chars"])
     thin = [
         ctx.records[e["primary"]]
         for e in kept
-        if len(ctx.records[e["primary"]]["snippet"]) < int(cfg["min_snippet_chars"])
+        if len(ctx.records[e["primary"]]["snippet"]) < min_chars
     ][: int(cfg["max"])]
 
     found: dict[str, dict[str, str]] = {}
     if thin and not args.no_fetch:
         with ThreadPoolExecutor(max_workers=int(cfg["workers"])) as executor:
-            for rid, lead in executor.map(lambda rec: _lead(rec, settings, tz), thin):
+            for rid, lead in executor.map(lambda rec: _lead(rec, settings, tz, min_chars), thin):
                 if lead["lead"] or lead["resolved_url"]:
                     found[rid] = lead
     write_json_atomic(ctx.run_dir / LEADS_FILE, found)
@@ -54,7 +56,7 @@ def cmd_leads(args: argparse.Namespace) -> int:
     no_text: list[str] = []
     for event in kept:
         rec = ctx.records[event["primary"]]
-        text = found.get(rec["id"], {}).get("lead") or rec["snippet"]
+        text = max(found.get(rec["id"], {}).get("lead", ""), rec["snippet"], key=len)
         if not text:  # 抓了页面也没有正文：写不出摘要，这个事件不落盘
             no_text.append(rec["id"])
             continue
@@ -92,7 +94,7 @@ def cmd_leads(args: argparse.Namespace) -> int:
 
 
 def _lead(
-    record: dict[str, Any], settings: dict[str, Any], tz: tzinfo
+    record: dict[str, Any], settings: dict[str, Any], tz: tzinfo, min_chars: int
 ) -> tuple[str, dict[str, str]]:
     nothing = {"lead": "", "resolved_url": ""}
     http = settings["http"]
@@ -102,6 +104,9 @@ def _lead(
         return record["id"], nothing
     if is_google_news(resp.url):  # 还停在 Google 的跳转页上
         return record["id"], nothing
-    page = parse_article_page(resp.text, resp.url, tz)
+    lead = parse_article_page(resp.text, resp.url, tz)["snippet"]
+    if len(lead) < min_chars:  # 描述只是一句副标题（量子位常这样）：读正文段落
+        body = article_text(resp.text)[: int(settings["snippet_max_chars"])]
+        lead = max(lead, body, key=len)
     resolved = resp.url if is_google_news(record["url"]) else ""
-    return record["id"], {"lead": page["snippet"], "resolved_url": resolved}
+    return record["id"], {"lead": lead, "resolved_url": resolved}

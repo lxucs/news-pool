@@ -105,3 +105,8 @@ def test_skill_md_quotes_the_message_check_prints() -> None:
     assert "kept events still have no text" in skill  # leads 的输出
     assert "next: open the viewer" in skill  # finalize 和空运行的 prepare 的最后一行
     assert "[nv] url:" in skill and "no news pool" in skill  # nv.py up 的输出
+    assert "note: a daily run now would skip" in skill  # status 的缺口提示
+    assert "long window: limits raised up to" in skill and "window gap:" in skill  # start
+    assert "To fetch it, start another daily run: start --since" in skill
+    assert "more entries in the window were left out" in skill  # prepare 的提示
+    assert "its oldest entry" in skill and "is newer than the window start" in skill

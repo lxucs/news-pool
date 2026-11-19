@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -171,6 +172,49 @@ def compute_windows(
     else:
         overall = Window(override if override is not None else end - first, end)
     return windows, overall
+
+
+def window_gaps(windows: dict[str, Window], cov: dict[str, datetime]) -> dict[str, Window]:
+    """时间窗起点晚于覆盖终点的来源，以及中间漏掉的那一段。每日运行落盘后覆盖终点越过这一段，
+    之后的每日运行也不会再抓它（时间窗被 `window.max_hours` 截短，或者 `--since` / `--hours`
+    给的起点太晚）。"""
+    return {
+        sid: Window(cov[sid], w.start)
+        for sid, w in windows.items()
+        if sid in cov and cov[sid] < w.start
+    }
+
+
+def group_gaps(gaps: dict[str, Window]) -> list[tuple[list[str], Window]]:
+    """缺口相同的来源合在一起（通常是上次一起抓的那一批），按缺口起点排序。"""
+    grouped: dict[Window, list[str]] = {}
+    for sid, gap in gaps.items():
+        grouped.setdefault(gap, []).append(sid)
+    return sorted(((sids, gap) for gap, sids in grouped.items()), key=lambda g: g[1].start)
+
+
+def backfill_args(gap: Window) -> str:
+    """补抓这段缺口的 `start` 参数。"""
+    since, until = (t.isoformat(timespec="seconds") for t in (gap.start, gap.end))
+    return f"--since {since} --until {until}"
+
+
+def gap_warnings(gaps: dict[str, Window]) -> list[str]:
+    return [
+        f"window gap: {', '.join(sids)} covered until {gap.start.isoformat(timespec='seconds')} "
+        f"but this window starts at {gap.end.isoformat(timespec='seconds')}; news in between is "
+        "not fetched, and once this daily run is finalized later daily runs won't fetch it "
+        f"either. To fetch it, start another daily run: start {backfill_args(gap)}"
+        for sids, gap in group_gaps(gaps)
+    ]
+
+
+def limit_scale(window: Window, window_cfg: dict[str, Any]) -> int:
+    """per_source_limit / per_query_limit 的放大倍数：时间窗折算成 `scale_hours` 的倍数（四舍五入，
+    所以晚跑几分钟的每日运行仍是 1 倍），至少 1 倍，最多 `max_scale` 倍。"""
+    hours = (window.end - window.start).total_seconds() / 3600
+    units = math.floor(hours / float(window_cfg["scale_hours"]) + 0.5)
+    return max(1, min(int(window_cfg["max_scale"]), units))
 
 
 def new_run_id(now: datetime, runs_dir: Path) -> str:
