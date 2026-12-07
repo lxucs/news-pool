@@ -48,7 +48,7 @@ None of them fits? Tell the agent what you care about (EVs, the NBA, drug develo
 
 <img src="docs/images/agent.png" width="600" alt="Asking the agent in WorkBuddy for today's AI news; it reports the run">
 
-In the reader, stories are grouped by the day they were fetched, most important first. Each one has a Chinese title, a one-line summary, a short synopsis, three key points and the other coverage of the same event. You can search; filter by category, tag or source; and star, hide, annotate or collect stories. There is a dark mode, `j` / `k` move between stories, and `?` lists every shortcut.
+In the reader, stories are grouped by the day they were fetched, most important first. Each one has a Chinese title, a one-line summary, a short synopsis, three key points and the other coverage of the same event. You can search, filter by category, tag or source, and star, hide, annotate or collect stories. The reader also supports dark mode.
 
 ## Install
 
@@ -107,6 +107,8 @@ Fetching needs network access, so a sandboxed harness (Codex, for example) may a
 **Collect**: tell the agent "抓今天的新闻" (fetch today's news), "只跑量子位和 HN" (only 量子位 and HN), "看看最近关于 Sora 的新闻" (recent news about Sora) or "把这几个链接收进来" (add these links). To change what you follow, edit `interests` (what you want and don't want) and `queries` (search terms) in `<pool>/profile/config.json`, or just ask the agent to. Each run picks up where the last one left off for every source, and stories you've seen don't come back; if your harness can schedule tasks, have it run every morning. After each run, the agent opens the reader and gives you its URL.
 
 **Read**: say "打开新闻" (open the news), or run `python3 /path/to/news-pool/news-pool/scripts/nv.py up` yourself, and open the URL it prints. The reader exits after two idle hours; open it again whenever you like.
+
+Press `↓` or `j` to open the next story in the current list and `↑` or `k` to open the previous one. Press `?` to see all shortcuts, then `?` or `Esc` to return to the same story. The arrow keys keep their usual behavior in the search box, note editor, and source selector. Arrow-key navigation also pauses while the collections menu or navigation drawer is open.
 
 Everything lives in the pool (`~/.news-pool` by default; set `NEWS_POOL_DIR` to move it):
 

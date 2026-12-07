@@ -200,6 +200,18 @@ def test_paging_keeps_the_total(lib: Library) -> None:
     assert page["total"] == 5 and page["offset"] == 2
 
 
+def test_unread_cursor_keeps_search_order_and_filters(lib: Library) -> None:
+    # A2 的标题匹配，B1 只在正文里匹配；B2 的笔记也匹配，但它被隐藏了。
+    lib.set_note(B2, "量产")
+    lib.set_state(B2, hidden=True)
+    first = lib.list_items(Query(view="unread", q="量产", limit=1))
+    assert first["next_after"] == A2
+    lib.set_state(A2, hidden=True)
+    second = lib.list_items(Query(view="unread", q="量产", limit=1, after=A2))
+    assert [row["id"] for row in second["items"]] == [B1]
+    assert second["next_after"] is None
+
+
 def test_mark_read_by_day_skips_hidden_items(lib: Library) -> None:
     lib.set_state(A1, hidden=True)
     assert lib.mark_read(fetch_day="261021") == 2

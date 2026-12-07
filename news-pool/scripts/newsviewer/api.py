@@ -178,6 +178,7 @@ class App:
             q=q.get("q", ""),
             offset=offset,
             limit=min(max(limit, 1), MAX_LIMIT),
+            after=q.get("after", ""),
         )
         return self.library.list_items(query)
 

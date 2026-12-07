@@ -106,6 +106,7 @@ class Query:
     q: str = ""
     offset: int = 0
     limit: int = 50
+    after: str = ""
 
 
 class Library:
@@ -163,12 +164,30 @@ class Library:
             if terms:
                 title_hit = " AND ".join("instr(i.title_hay, ?) > 0" for _ in terms)
                 order = f"CASE WHEN {title_hit} THEN 0 ELSE 1 END, {order}"
+            if query.after:
+                if query.view != "unread" or query.offset:
+                    raise ApiError("after requires view=unread and offset=0")
+                self._require_item(query.after)
+                # 上一页末条可能已经读过或隐藏。把它放回原来的排序位置，只取它后面的未读条目。
+                sql = (
+                    f"WITH ranked AS (SELECT i.id, ROW_NUMBER() OVER (ORDER BY {order}) AS pos "
+                    f"{_FROM} WHERE ({where}) OR i.id = ?) "
+                    f"SELECT {_LIST_COLUMNS} {_FROM} JOIN ranked r ON r.id = i.id "
+                    "WHERE r.pos > (SELECT pos FROM ranked WHERE id = ?) ORDER BY r.pos"
+                )
+                args = [*terms, *params, query.after, query.after]
+            else:
+                sql = f"SELECT {_LIST_COLUMNS} {_FROM}{joins} WHERE {where} ORDER BY {order}"
+                args = [*params, *terms]
+            limit = query.limit + 1 if query.view == "unread" else query.limit
             rows = self._conn.execute(
-                f"SELECT {_LIST_COLUMNS} {_FROM}{joins} WHERE {where} "
-                f"ORDER BY {order} LIMIT ? OFFSET ?",
-                [*params, *terms, query.limit, query.offset],
+                f"{sql} LIMIT ? OFFSET ?", [*args, limit, query.offset]
             ).fetchall()
-        return {"items": [_list_row(r) for r in rows], "total": total, "offset": query.offset}
+        items = [_list_row(r) for r in rows[: query.limit]]
+        page = {"items": items, "total": total, "offset": query.offset}
+        if query.view == "unread":
+            page["next_after"] = items[-1]["id"] if items and len(rows) > len(items) else None
+        return page
 
     def item(self, item_id: str) -> dict[str, Any]:
         with self._lock:

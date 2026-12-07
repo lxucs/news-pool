@@ -136,6 +136,6 @@ export default {
   </article>
 </section>
 <section v-else class="reader reader-empty">
-  <div><p>选择一条新闻开始阅读</p><p class="muted">j / k 上下切换 · / 搜索 · ? 全部快捷键</p></div>
+  <div><p>选择一条新闻开始阅读</p><p class="muted">↑ / ↓ 切换条目 · / 搜索 · ? 全部快捷键</p></div>
 </section>`,
 };

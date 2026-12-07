@@ -7,7 +7,7 @@ import { emptyRoute, parseHash, toHash } from "./router.js";
 export const DAY_VIEWS = ["latest", "unread"]; // 按日期分组显示的视图
 const LIST_KEYS = ["view", "cid", "run", "q", "category", "tag", "source"];
 const TOAST_MS = 5000;
-const PREFETCH_ROWS = 5; // 用 j / k 选到已加载行的末尾附近时，加载下一页
+const PREFETCH_ROWS = 5; // 用快捷键选到已加载行的末尾附近时，加载下一页
 const THEME_KEY = "news-viewer-theme";
 
 export const store = reactive({
@@ -25,6 +25,7 @@ export const store = reactive({
 });
 
 let listToken = 0; // 一旦发出更新的列表请求，之前请求的响应就作废
+let nextUnread; // 未读视图用末条 id 翻页，null 表示末页；没有此字段的响应仍按 offset 翻页。
 
 export function showToast(text, undo = null) {
   const at = Date.now();
@@ -49,7 +50,9 @@ export async function refreshMeta() {
 }
 
 export async function loadItems(reset) {
-  if (!reset && (store.loading || store.items.length >= store.total)) return;
+  const hasMore = nextUnread === undefined ? store.items.length < store.total : !!nextUnread;
+  if (!reset && (store.loading || !hasMore)) return;
+  if (reset) nextUnread = null;
   const token = ++listToken;
   const r = store.route;
   store.loading = true;
@@ -62,10 +65,12 @@ export async function loadItems(reset) {
       category: r.category,
       tag: r.tag,
       source: r.source,
-      offset: reset ? 0 : store.items.length,
+      after: nextUnread,
+      offset: reset || nextUnread ? 0 : store.items.length,
       limit: store.meta ? store.meta.settings.page_size : "",
     });
     if (token !== listToken) return;
+    nextUnread = page.next_after;
     store.items = reset ? page.items : store.items.concat(page.items);
     store.total = page.total;
   } catch (err) {

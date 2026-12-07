@@ -35,6 +35,8 @@ function escape() {
 }
 
 const KEYS = {
+  ArrowDown: () => step(1),
+  ArrowUp: () => step(-1),
   j: () => step(1),
   k: () => step(-1),
   o: openOriginal,
@@ -54,10 +56,16 @@ const KEYS = {
 
 function onKey(event) {
   if (event.metaKey || event.ctrlKey || event.altKey) return;
-  if (typing(event.target)) {
+  if (store.helpOpen) {
+    if (event.key !== "Escape" && event.key !== "?") return;
+  } else if (typing(event.target)) {
     if (event.key === "Escape") event.target.blur();
     return;
   }
+  if (
+    (event.key === "ArrowDown" || event.key === "ArrowUp") &&
+    (event.shiftKey || store.menuOpen || store.drawerOpen)
+  ) return;
   const action = KEYS[event.key];
   if (!action) return;
   event.preventDefault();

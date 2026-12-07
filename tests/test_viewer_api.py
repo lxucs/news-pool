@@ -114,6 +114,18 @@ def test_item_detail_and_unknown_ids(env: Env) -> None:
     assert call(env.app, "GET", "/api/items/not-an-id")[0] == 404
 
 
+def test_unread_page_continues_after_opening_its_last_item(env: Env) -> None:
+    _, first = call(env.app, "GET", "/api/items", view="unread", limit="1")
+    assert first["next_after"] == ITEM
+    call(env.app, "PATCH", f"/api/items/{ITEM}/state", {"read": True})
+    status, second = call(
+        env.app, "GET", "/api/items", view="unread", limit="1", after=first["next_after"]
+    )
+    assert status == 200 and second["total"] == 1
+    assert [row["id"] for row in second["items"]] == [OTHER]
+    assert second["next_after"] is None
+
+
 def test_state_validation(env: Env) -> None:
     url = f"/api/items/{ITEM}/state"
     assert call(env.app, "PATCH", url, b"{not json")[0] == 400
