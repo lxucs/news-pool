@@ -1,11 +1,16 @@
-"""阅读器测试的构造工具：按 references/schema.md 描述的格式在磁盘上搭建新闻池。"""
+"""阅读器测试共用的新闻池、应用和时钟。"""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
+
+from newsviewer.api import App
+from newsviewer.config import load_settings
+from newsviewer.index import Library
 
 CREATED = "2026-10-22T09:00:00+08:00"
 
@@ -126,3 +131,37 @@ def write_run(
             json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
         )
     return run_dir
+
+
+ITEM, OTHER = hex_id(0xA1), hex_id(0xA2)
+
+
+@contextmanager
+def viewer_app(root: Path, on_shutdown: Callable[[], None] = lambda: None) -> Iterator[App]:
+    """API 和 HTTP handler 使用同一组数据，让查询能区分匹配和未匹配的条目。"""
+    pool = root / "pool"
+    write_run(
+        pool,
+        "20261021-080000",
+        [item_doc(ITEM, "第一条", importance=0.9), item_doc(OTHER, "第二条", importance=0.3)],
+    )
+    with closing(Library(pool, refresh_s=0)) as library:
+        yield App(
+            library,
+            load_settings(pool),
+            port=8765,
+            instance="inst",
+            on_shutdown=on_shutdown,
+            static_dir=root / "static",
+        )
+
+
+class FakeTime:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds

@@ -44,17 +44,13 @@ def test_items_are_found_by_file_then_by_id(tmp_path: Path) -> None:
 def test_missing_escaping_or_foreign_item_files_give_none(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    run = _run(write_run(tmp_path, "20261021-080000", [item_doc(ID, "缺文件")], skip_files=[ID]))
-    entry = run.entries[0]
+    docs = [item_doc(ID, "缺文件"), item_doc(OTHER, "别的")]
+    entry, other = _run(write_run(tmp_path, "20261021-080000", docs, skip_files=[ID])).entries
     assert poolread.load_item(tmp_path, entry) is None
     escaping = {**entry, "file": "../runs/20261021-080000/run.json"}
     assert poolread.load_item(tmp_path, escaping) is None
     assert "outside items/" in capsys.readouterr().out
-    (tmp_path / "items").mkdir(exist_ok=True)  # 这个运行没有写任何条目文件
-    (tmp_path / "items" / "x.json").write_text(
-        json.dumps(item_doc(OTHER, "别的")), encoding="utf-8"
-    )
-    assert poolread.load_item(tmp_path, {**entry, "file": "x.json"}) is None  # id 对不上
+    assert poolread.load_item(tmp_path, {**entry, "file": other["file"]}) is None  # id 对不上
 
 
 def test_a_broken_manifest_is_skipped_with_a_warning(

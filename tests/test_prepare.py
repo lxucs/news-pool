@@ -28,14 +28,9 @@ def test_sample_counts_tiers_and_triage_input(
     run_dir = prepared_run(tmp_path / "p", monkeypatch)
     run = load_run(run_dir)
     assert run["stage"] == "prepared"
-    s = run["stats"]
-    assert (s["candidates"], s["new"], s["duplicate"], s["out_of_window"], s["no_time"]) == (
-        8,
-        5,
-        1,
-        1,
-        1,
-    )
+    stats = run["stats"]
+    assert stats["candidates"] == 8 and stats["new"] == 5
+    assert stats["duplicate"] == stats["out_of_window"] == stats["no_time"] == 1
     tri = read_json_file(run_dir / "triage_input.json")
     assert tri["kind"] == "daily" and tri["min_importance"] == 0.35
     assert tri["criterion"].startswith("AI 大模型")
@@ -52,34 +47,54 @@ def test_sample_counts_tiers_and_triage_input(
     assert not any(i["related_only"] for i in items)  # 都有正文，都能当 primary
 
 
-def test_title_duplicates_keep_the_more_authoritative_copy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def manual_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
-    write_candidates(
-        run_dir,
-        "manual",
+    return started_run(tmp_path / "p", "--only", "none", "--hours", "48")
+
+
+def _fetch_manual(run_dir: Path, rows: list[dict[str, str]] | str) -> None:
+    write_candidates(run_dir, "manual", rows)
+    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
+
+
+def _article(url: str, title: str, time: str, **fields: str) -> dict[str, str]:
+    return {
+        "url": url,
+        "title": title,
+        "published_at": f"2026-10-20T{time}:00+08:00",
+        "snippet": "正文",
+        **fields,
+    }
+
+
+@pytest.mark.parametrize(
+    "blog, reuters, blog_time, reuters_time",
+    [
+        pytest.param("英伟达发布新 GPU", "英伟达发布新GPU！", "08:00", "09:00", id="normalized"),
+        pytest.param(
+            "英伟达发布新一代数据中心 GPU",
+            "英伟达发布新一代数据中心 GPU，功耗降低 30%",
+            "08:00",
+            "09:00",
+            id="suffix",
+        ),
+        pytest.param("快讯：苹果发布M5芯片", "苹果发布M5芯片", "09:00", "08:00", id="prefix"),
+    ],
+)
+def test_title_duplicates_keep_the_more_authoritative_copy(
+    manual_run: Path, blog: str, reuters: str, blog_time: str, reuters_time: str
+) -> None:
+    _fetch_manual(
+        manual_run,
         [
-            {
-                "url": "https://blog.example.com/copy",
-                "title": "英伟达发布新 GPU",
-                "published_at": "2026-10-20T08:00:00+08:00",
-                "snippet": "正文",
-                "source": "Some Blog",
-            },
-            {
-                "url": "https://www.reuters.com/nvidia",
-                "title": "英伟达发布新GPU！",
-                "published_at": "2026-10-20T09:00:00+08:00",
-                "snippet": "正文",
-                "source": "Reuters",
-            },
+            _article("https://blog.example.com/copy", blog, blog_time, source="Some Blog"),
+            _article("https://www.reuters.com/news", reuters, reuters_time, source="Reuters"),
         ],
     )
-    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
-    assert [r["source_name"] for r in read_json_file(run_dir / "records.json")] == ["Reuters"]
+    assert cli.main(["prepare", "--run", str(manual_run)]) == 0
+    assert [r["source_name"] for r in read_json_file(manual_run / "records.json")] == ["Reuters"]
+    assert load_run(manual_run)["stats"]["duplicate"] == 1
 
 
 def test_cross_run_dedup_daily_skips_all_adhoc_skips_only_kept(
@@ -102,31 +117,23 @@ def test_cross_run_dedup_daily_skips_all_adhoc_skips_only_kept(
     assert reuters not in adhoc_ids and sports in adhoc_ids
 
 
-def test_source_window_applies_and_links_are_exempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def feed_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "qbitai", "--hours", "6")  # 从 10-20 18:00 开始
+    return started_run(tmp_path / "p", "--only", "qbitai", "--hours", "6")  # 从 10-20 18:00 开始
+
+
+def test_source_window_applies_and_links_are_exempt(feed_run: Path) -> None:
     write_candidates(
-        run_dir,
+        feed_run,
         "qbitai",
         [
-            {
-                "url": "https://www.qbitai.com/a",
-                "title": "窗口内",
-                "published_at": "2026-10-20T20:00:00+08:00",
-                "snippet": "正文",
-            },
-            {
-                "url": "https://www.qbitai.com/b",
-                "title": "窗口外",
-                "published_at": "2026-10-20T10:00:00+08:00",
-                "snippet": "正文",
-            },
+            _article("https://www.qbitai.com/a", "窗口内", "20:00"),
+            _article("https://www.qbitai.com/b", "窗口外", "10:00"),
         ],
     )
     write_candidates(
-        run_dir,
+        feed_run,
         "links",
         [
             {
@@ -139,85 +146,45 @@ def test_source_window_applies_and_links_are_exempt(
         ],
     )
     set_fetched(
-        run_dir,
+        feed_run,
         {"qbitai": {"ok": True, "fetched": 2, "error": "", "oldest": "2026-10-20T10:00:00+08:00"}},
     )
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
-    titles = {i["title"] for i in read_json_file(run_dir / "triage_input.json")["items"]}
+    assert cli.main(["prepare", "--run", str(feed_run)]) == 0
+    titles = {i["title"] for i in read_json_file(feed_run / "triage_input.json")["items"]}
     assert titles == {"窗口内", "用户投递的旧文"}
-    assert load_run(run_dir)["warnings"] == []
+    assert load_run(feed_run)["warnings"] == []
 
 
-def test_feed_that_only_reaches_back_part_of_the_window_warns(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "qbitai", "--hours", "6")
-    write_candidates(
-        run_dir,
-        "qbitai",
-        [
-            {
-                "url": "https://www.qbitai.com/a",
-                "title": "最新",
-                "published_at": "2026-10-20T20:00:00+08:00",
-                "snippet": "正文",
-            },
-        ],
-    )
-    set_fetched(
-        run_dir,
-        {"qbitai": {"ok": True, "fetched": 1, "error": "", "oldest": "2026-10-20T20:00:00+08:00"}},
-    )
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
-    warnings = load_run(run_dir)["warnings"]
-    assert len(warnings) == 1 and warnings[0].startswith("qbitai:")
+def _feed_warnings(feed_run: Path, oldest: str, **limits: int) -> list[str]:
+    write_candidates(feed_run, "qbitai", [_article("https://www.qbitai.com/a", "最新", "20:00")])
+    fetched = {"ok": True, "fetched": 1, "error": "", "oldest": f"2026-10-20T{oldest}:00+08:00"}
+    set_fetched(feed_run, {"qbitai": {**fetched, **limits}})
+    assert cli.main(["prepare", "--run", str(feed_run)]) == 0
+    return load_run(feed_run)["warnings"]
 
 
-def test_feed_deep_enough_but_over_its_limit_warns_only_about_the_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "qbitai", "--hours", "6")
-    write_candidates(
-        run_dir,
-        "qbitai",
-        [
-            {
-                "url": "https://www.qbitai.com/a",
-                "title": "最新",
-                "published_at": "2026-10-20T20:00:00+08:00",
-                "snippet": "正文",
-            },
-        ],
-    )
-    # 订阅源暴露的最早一条早于窗口起点（没有漏在订阅源那头），但窗内有 3 条超出了上限
-    fetched = {"ok": True, "fetched": 1, "error": "", "oldest": "2026-10-20T10:00:00+08:00"}
-    set_fetched(run_dir, {"qbitai": {**fetched, "over_limit": 3}})
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
-    (warning,) = load_run(run_dir)["warnings"]
+def test_feed_that_only_reaches_back_part_of_the_window_warns(feed_run: Path) -> None:
+    (warning,) = _feed_warnings(feed_run, "20:00")
+    assert warning.startswith("qbitai: its oldest entry")
+
+
+def test_feed_deep_enough_warns_only_about_its_limit(feed_run: Path) -> None:
+    (warning,) = _feed_warnings(feed_run, "10:00", over_limit=3)
     assert warning.startswith("qbitai: 3 more entries in the window were left out (limit 10)")
-    # 旧的 run.json 里没有 over_limit：不提示
-    set_fetched(run_dir, {"qbitai": fetched})
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
-    assert load_run(run_dir)["warnings"] == []
+    # 兼容缺少 over_limit 的旧运行，重跑时不保留过期的警告。
+    assert _feed_warnings(feed_run, "10:00") == []
 
 
-def test_window_gap_warning_survives_a_rerun_of_prepare(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
-    run = load_run(run_dir)
+def test_window_gap_warning_survives_a_rerun_of_prepare(manual_run: Path) -> None:
+    run = load_run(manual_run)
     run["window_gaps"] = {
         "qbitai": {"start": "2026-10-01T08:00:00+08:00", "end": "2026-10-18T00:00:00+08:00"}
     }
-    save_run(run_dir, run)
-    write_candidates(run_dir, "manual", SAMPLE.read_text(encoding="utf-8"))
-    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
+    save_run(manual_run, run)
+    _fetch_manual(manual_run, SAMPLE.read_text(encoding="utf-8"))
     for _ in range(2):
-        assert cli.main(["prepare", "--run", str(run_dir)]) == 0
-        (warning,) = load_run(run_dir)["warnings"]
+        assert cli.main(["prepare", "--run", str(manual_run)]) == 0
+        (warning,) = load_run(manual_run)["warnings"]
         assert warning.startswith("window gap: qbitai covered until 2026-10-01T08:00:00+08:00")
         assert "start --since 2026-10-01T08:00:00+08:00 --until 2026-10-18T00:00:00+08:00" in (
             warning
@@ -293,18 +260,18 @@ def test_rows_without_text_are_dropped_except_from_search_sources(
     assert [i["related_only"] for i in items] == [True]
 
 
-def test_cap_keeps_the_newest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
-    write_candidates(run_dir, "manual", SAMPLE.read_text(encoding="utf-8"))
-    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
-    run = load_run(run_dir)
+def test_cap_keeps_the_newest_and_warns_about_excess(manual_run: Path) -> None:
+    _fetch_manual(manual_run, SAMPLE.read_text(encoding="utf-8"))
+    run = load_run(manual_run)
     run["settings"]["max_candidates"] = 2
-    save_run(run_dir, run)
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
-    urls = [r["url"] for r in read_json_file(run_dir / "records.json")]
+    save_run(manual_run, run)
+    assert cli.main(["prepare", "--run", str(manual_run)]) == 0
+    urls = [r["url"] for r in read_json_file(manual_run / "records.json")]
     assert len(urls) == 2 and "bloomberg.com" in urls[0] and "sports.example.com" in urls[1]
-    assert load_run(run_dir)["stats"]["over_cap"] == 3
+    result = load_run(manual_run)
+    assert result["stats"]["over_cap"] == 3
+    (warning,) = result["warnings"]
+    assert "3 candidates over max_candidates" in warning
 
 
 def test_no_new_candidates_finalizes_an_empty_run(
@@ -312,8 +279,7 @@ def test_no_new_candidates_finalizes_an_empty_run(
 ) -> None:
     pin_clock(monkeypatch, SAMPLE_NOW)
     run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "1")
-    write_candidates(run_dir, "manual", SAMPLE.read_text(encoding="utf-8"))
-    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
+    _fetch_manual(run_dir, SAMPLE.read_text(encoding="utf-8"))
     assert cli.main(["prepare", "--run", str(run_dir)]) == 0
     assert load_run(run_dir)["status"] == "finalized"
     assert read_json_file(run_dir / "manifest.json")["items"] == []
@@ -333,237 +299,91 @@ def test_prepare_before_fetch_is_a_usage_error(
     assert "fetch" in capsys.readouterr().err
 
 
-def test_broken_manual_line_exits_3_before_anything_is_written(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    "text, line",
+    [
+        pytest.param(
+            SAMPLE.read_text(encoding="utf-8").splitlines()[0]
+            + '\n{"url": "https://a.example.com/x", "title": \n',
+            2,
+            id="broken-second-row",
+        ),
+        pytest.param(
+            '{\n  "url": "https://a.example.com/x",\n  "title": "t"\n}\n', 1, id="pretty-json"
+        ),
+    ],
+)
+def test_invalid_manual_jsonl_exits_3_before_anything_is_written(
+    manual_run: Path, capsys: pytest.CaptureFixture[str], text: str, line: int
 ) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
-    good = SAMPLE.read_text(encoding="utf-8").splitlines()[0]
-    write_candidates(run_dir, "manual", good + '\n{"url": "https://a.example.com/x", "title": \n')
-    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 3
-    assert "manual.jsonl:2:" in capsys.readouterr().err
-    assert load_run(run_dir)["stage"] == "fetched"
-    assert load_run(run_dir)["status"] == "started"
-    assert not (run_dir / "records.json").exists()
+    _fetch_manual(manual_run, text)
+    assert cli.main(["prepare", "--run", str(manual_run)]) == 3
+    assert f"manual.jsonl:{line}:" in capsys.readouterr().err
+    run = load_run(manual_run)
+    assert run["stage"] == "fetched" and run["status"] == "started"
+    assert not (manual_run / "records.json").exists()
 
 
-def test_manual_file_with_pretty_printed_json_is_not_silently_empty(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
-    write_candidates(
-        run_dir, "manual", '{\n  "url": "https://a.example.com/x",\n  "title": "t"\n}\n'
-    )
-    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 3
-    assert load_run(run_dir)["status"] == "started"
-
-
-def test_manual_file_tolerates_a_bom_and_a_fence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
+def test_manual_file_tolerates_a_bom_and_a_fence(manual_run: Path) -> None:
     body = SAMPLE.read_text(encoding="utf-8")
-    write_candidates(run_dir, "manual", "\ufeff```json\n" + body + "```\n")
-    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
-    assert load_run(run_dir)["stats"]["candidates"] == 8
+    _fetch_manual(manual_run, "\ufeff```json\n" + body + "```\n")
+    assert cli.main(["prepare", "--run", str(manual_run)]) == 0
+    assert load_run(manual_run)["stats"]["candidates"] == 8
 
 
 def test_bom_in_an_adapter_candidate_file_is_stripped_and_unreadable_lines_warn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    manual_run: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
-    row = (
-        '{"url": "https://a.example.com/x", "title": "某新闻", '
-        '"published_at": "2026-10-20T10:00:00+08:00", "snippet": "正文"}'
-    )
-    write_candidates(run_dir, "qbitai", "\ufeff" + row + "\nnot json\n")
-    set_fetched(run_dir, {})
+    row = json.dumps(_article("https://a.example.com/x", "某新闻", "10:00"), ensure_ascii=False)
+    write_candidates(manual_run, "qbitai", "\ufeff" + row + "\nnot json\n")
+    set_fetched(manual_run, {})
     capsys.readouterr()
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
+    assert cli.main(["prepare", "--run", str(manual_run)]) == 0
     out = capsys.readouterr().out
-    assert load_run(run_dir)["stats"]["new"] == 1
+    assert load_run(manual_run)["stats"]["new"] == 1
     assert "warning" in out and "qbitai.jsonl" in out and "1 unreadable" in out
 
 
-def test_candidates_over_the_cap_leave_a_warning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "titles, expected",
+    [
+        pytest.param(
+            ["苹果发布M5芯片", "苹果发布M6芯片", "苹果发布M5 Pro芯片"],
+            ["苹果发布M5 Pro芯片", "苹果发布M5芯片", "苹果发布M6芯片"],
+            id="single-token-difference",
+        ),
+        pytest.param(
+            ["声明", "某公司发布重要声明", "声明"], ["声明", "某公司发布重要声明"], id="short-title"
+        ),
+    ],
+)
+def test_only_exact_matches_merge_for_distinct_or_short_titles(
+    manual_run: Path, titles: list[str], expected: list[str]
 ) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
-    write_candidates(run_dir, "manual", SAMPLE.read_text(encoding="utf-8"))
-    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
-    run = load_run(run_dir)
-    run["settings"]["max_candidates"] = 2
-    save_run(run_dir, run)
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
-    warnings = load_run(run_dir)["warnings"]
-    assert len(warnings) == 1 and "3 candidates over max_candidates" in warnings[0]
-
-
-def test_qualifier_suffix_title_is_a_duplicate_within_a_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
-    write_candidates(
-        run_dir,
-        "manual",
+    _fetch_manual(
+        manual_run,
         [
-            {
-                "url": "https://blog.example.com/short",
-                "title": "英伟达发布新一代数据中心 GPU",
-                "published_at": "2026-10-20T08:00:00+08:00",
-                "snippet": "正文",
-                "source": "Some Blog",
-            },
-            {
-                "url": "https://www.reuters.com/long",
-                "title": "英伟达发布新一代数据中心 GPU，功耗降低 30%",
-                "published_at": "2026-10-20T09:00:00+08:00",
-                "snippet": "正文",
-                "source": "Reuters",
-            },
+            _article(f"https://news.example.com/{hour}", title, f"{hour:02d}:00")
+            for hour, title in enumerate(titles, 8)
         ],
     )
-    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
-    assert [r["source_name"] for r in read_json_file(run_dir / "records.json")] == ["Reuters"]
-    assert load_run(run_dir)["stats"]["duplicate"] == 1
+    assert cli.main(["prepare", "--run", str(manual_run)]) == 0
+    assert sorted(r["title"] for r in read_json_file(manual_run / "records.json")) == expected
+    assert load_run(manual_run)["stats"]["duplicate"] == len(titles) - len(expected)
 
 
-def test_qualifier_prefix_title_is_also_a_duplicate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
-    write_candidates(
-        run_dir,
-        "manual",
+def test_title_dup_min_tokens_is_tunable(manual_run: Path) -> None:
+    _fetch_manual(
+        manual_run,
         [
-            {
-                "url": "https://www.reuters.com/plain",
-                "title": "苹果发布M5芯片",
-                "published_at": "2026-10-20T08:00:00+08:00",
-                "snippet": "正文",
-                "source": "Reuters",
-            },
-            {
-                "url": "https://blog.example.com/flash",
-                "title": "快讯：苹果发布M5芯片",
-                "published_at": "2026-10-20T09:00:00+08:00",
-                "snippet": "正文",
-                "source": "Some Blog",
-            },
+            _article("https://a.example.com/1", "声明", "08:00"),
+            _article("https://b.example.com/2", "某公司发布重要声明", "09:00"),
         ],
     )
-    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
-    assert [r["source_name"] for r in read_json_file(run_dir / "records.json")] == ["Reuters"]
-    assert load_run(run_dir)["stats"]["duplicate"] == 1
-
-
-def test_single_token_differences_stay_separate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
-    write_candidates(
-        run_dir,
-        "manual",
-        [
-            {
-                "url": "https://a.example.com/m5",
-                "title": "苹果发布M5芯片",
-                "published_at": "2026-10-20T08:00:00+08:00",
-                "snippet": "正文",
-            },
-            {
-                "url": "https://b.example.com/m6",
-                "title": "苹果发布M6芯片",
-                "published_at": "2026-10-20T08:30:00+08:00",
-                "snippet": "正文",
-            },
-            {
-                "url": "https://c.example.com/m5pro",
-                "title": "苹果发布M5 Pro芯片",
-                "published_at": "2026-10-20T09:00:00+08:00",
-                "snippet": "正文",
-            },
-        ],
-    )
-    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
-    titles = sorted(r["title"] for r in read_json_file(run_dir / "records.json"))
-    assert titles == ["苹果发布M5 Pro芯片", "苹果发布M5芯片", "苹果发布M6芯片"]
-    assert load_run(run_dir)["stats"]["duplicate"] == 0
-
-
-def test_short_titles_dedup_only_exactly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
-    write_candidates(
-        run_dir,
-        "manual",
-        [
-            {
-                "url": "https://a.example.com/1",
-                "title": "声明",
-                "published_at": "2026-10-20T08:00:00+08:00",
-                "snippet": "正文",
-            },
-            {
-                "url": "https://b.example.com/2",
-                "title": "某公司发布重要声明",
-                "published_at": "2026-10-20T09:00:00+08:00",
-                "snippet": "正文",
-            },
-            {
-                "url": "https://c.example.com/3",
-                "title": "声明",
-                "published_at": "2026-10-20T10:00:00+08:00",
-                "snippet": "正文",
-            },
-        ],
-    )
-    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
-    titles = sorted(r["title"] for r in read_json_file(run_dir / "records.json"))
-    assert titles == ["声明", "某公司发布重要声明"]
-    assert load_run(run_dir)["stats"]["duplicate"] == 1
-
-
-def test_title_dup_min_tokens_is_tunable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pin_clock(monkeypatch, SAMPLE_NOW)
-    run_dir = started_run(tmp_path / "p", "--only", "none", "--hours", "48")
-    write_candidates(
-        run_dir,
-        "manual",
-        [
-            {
-                "url": "https://a.example.com/1",
-                "title": "声明",
-                "published_at": "2026-10-20T08:00:00+08:00",
-                "snippet": "正文",
-            },
-            {
-                "url": "https://b.example.com/2",
-                "title": "某公司发布重要声明",
-                "published_at": "2026-10-20T09:00:00+08:00",
-                "snippet": "正文",
-            },
-        ],
-    )
-    assert cli.main(["fetch", "--run", str(run_dir)]) == 0
-    run = load_run(run_dir)
+    run = load_run(manual_run)
     run["settings"]["title_dup_min_tokens"] = 2
-    save_run(run_dir, run)
-    assert cli.main(["prepare", "--run", str(run_dir)]) == 0
+    save_run(manual_run, run)
+    assert cli.main(["prepare", "--run", str(manual_run)]) == 0
     # 两条都是 tier 3，所以较早的候选（声明）留下，较长的标题算作重复。
-    assert [r["title"] for r in read_json_file(run_dir / "records.json")] == ["声明"]
-    assert load_run(run_dir)["stats"]["duplicate"] == 1
+    assert [r["title"] for r in read_json_file(manual_run / "records.json")] == ["声明"]
+    assert load_run(manual_run)["stats"]["duplicate"] == 1

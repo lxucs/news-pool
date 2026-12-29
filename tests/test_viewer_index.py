@@ -1,16 +1,14 @@
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from helpers import prepared_run, sample_enriched, sample_triage, write_enriched, write_triage
-from viewer_helpers import hex_id, item_doc, write_run
+from helpers import finish_run, prepared_run, read_json_file
+from viewer_helpers import FakeTime, hex_id, item_doc, write_run
 
-from newsdigest import cli as nd_cli
 from newsviewer import userdb
 from newsviewer.errors import ApiError, NotFound
 from newsviewer.index import Library, Query
@@ -124,15 +122,15 @@ def test_an_id_already_indexed_from_an_earlier_run_wins(tmp_path: Path) -> None:
 
 
 def test_refresh_picks_up_a_run_that_finalizes_later(pool: Path) -> None:
-    now = [0.0]
-    library = Library(pool, refresh_s=5, clock=lambda: now[0])
+    t = FakeTime()
+    library = Library(pool, refresh_s=5, clock=t.clock)
     assert library.list_items(Query())["total"] == 5
     run_dir = write_run(pool, RUN3, [item_doc(hex_id(0xE1), "稍后完成")], created_at=DAY2)
     run_json = run_dir / "run.json"
     stat = run_json.stat()
     os.utime(run_json, (stat.st_atime, stat.st_mtime + 10))  # 照顾 mtime 精度粗的文件系统
     assert library.list_items(Query())["total"] == 5  # 还在 refresh_s 之内：尚未重新扫描
-    now[0] = 6.0
+    t.sleep(6)
     assert library.list_items(Query())["total"] == 6
     library.close()
 
@@ -266,13 +264,8 @@ def test_the_viewer_reads_a_pool_written_by_nd_py(
     """契约测试：nd.py 写的和阅读器读的一旦对不上，这里就会失败。"""
     pool = tmp_path / "p"
     run_dir = prepared_run(pool, monkeypatch)
-    write_triage(run_dir, sample_triage(run_dir))
-    assert nd_cli.main(["check", "--run", str(run_dir)]) == 0
-    assert nd_cli.main(["leads", "--run", str(run_dir), "--no-fetch"]) == 0
-    write_enriched(run_dir, sample_enriched(run_dir))
-    assert nd_cli.main(["check", "--run", str(run_dir)]) == 0
-    assert nd_cli.main(["finalize", "--run", str(run_dir)]) == 0
-    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    finish_run(run_dir)
+    manifest = read_json_file(run_dir / "manifest.json")
 
     library = Library(pool, refresh_s=0)
     rows = library.list_items(Query())["items"]

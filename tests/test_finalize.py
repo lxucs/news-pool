@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from helpers import (
+    enriched_run,
     id_for,
     prepared_run,
     read_json_file,
@@ -20,16 +21,9 @@ from newsdigest.pool import load_run
 from newsdigest.status import next_step
 
 
-def ready(run_dir: Path, triage: dict | None = None) -> Path:
-    write_triage(run_dir, triage or sample_triage(run_dir))
-    assert cli.main(["leads", "--run", str(run_dir), "--no-fetch"]) == 0
-    write_enriched(run_dir, sample_enriched(run_dir))
-    return run_dir
-
-
 @pytest.fixture
 def run_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    return ready(prepared_run(tmp_path / "p", monkeypatch))
+    return enriched_run(prepared_run(tmp_path / "p", monkeypatch))
 
 
 def _items_dir(run_dir: Path) -> Path:
@@ -37,9 +31,8 @@ def _items_dir(run_dir: Path) -> Path:
 
 
 def _item_file(run_dir: Path, rid: str) -> Path:
-    matches = list(_items_dir(run_dir).rglob(f"*.{rid}.json"))
-    assert len(matches) == 1
-    return matches[0]
+    (match,) = _items_dir(run_dir).rglob(f"*.{rid}.json")
+    return match
 
 
 def test_finalize_writes_items_manifest_seen(
@@ -65,7 +58,8 @@ def test_finalize_writes_items_manifest_seen(
     assert [r["id"] for r in item["related"]] == [verge]
     assert item["related"][0]["title"].startswith("OpenAI 新一代推理模型发布")
     assert item["source"]["tier"] == 1 and item["metrics"]["importance"] == 0.8
-    assert item["collected_at"] == read_json_file(run_dir / "run.json")["created_at"]
+    run = load_run(run_dir)
+    assert item["collected_at"] == run["created_at"]
     assert item["synopsis"].startswith("OpenAI 发布新一代推理模型")
     tc = read_json_file(_item_file(run_dir, techcrunch))
     assert tc["title_zh"].startswith("Anthropic") and tc["language"] == "en"
@@ -90,8 +84,7 @@ def test_finalize_writes_items_manifest_seen(
             f"{sports} dropped",
         ]
     )
-    run = read_json_file(run_dir / "run.json")
-    assert run["status"] == "finalized" and run["stage"] == "finalized"
+    assert run["status"] == run["stage"] == "finalized"
     out = capsys.readouterr().out
     assert "#1 [0.80]" in out
     # 汇报时要把运行目录告诉用户，然后直接打开阅读器看这次运行
@@ -107,7 +100,7 @@ def test_events_below_threshold_are_not_written_but_are_seen(
     run_dir = prepared_run(tmp_path / "p", monkeypatch)
     triage = sample_triage(run_dir)
     triage["events"][2]["importance"] = 0.2  # bloomberg
-    ready(run_dir, triage)
+    enriched_run(run_dir, triage)
     assert cli.main(["finalize", "--run", str(run_dir)]) == 0
     bloomberg = id_for(run_dir, "bloomberg.com")
     assert not list(_items_dir(run_dir).rglob(f"*.{bloomberg}.json"))
@@ -117,7 +110,7 @@ def test_events_below_threshold_are_not_written_but_are_seen(
 def test_adhoc_run_marks_only_kept_items_seen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    run_dir = ready(prepared_run(tmp_path / "p", monkeypatch, "--query", "AI"))
+    run_dir = enriched_run(prepared_run(tmp_path / "p", monkeypatch, "--query", "AI"))
     assert cli.main(["finalize", "--run", str(run_dir)]) == 0
     lines = (run_dir / "seen.txt").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 4 and all(line.endswith(" kept") for line in lines)
@@ -130,9 +123,9 @@ def test_validation_failure_writes_nothing(run_dir: Path) -> None:
     del rows[1]["title_zh"]
     write_enriched(run_dir, rows)
     assert cli.main(["finalize", "--run", str(run_dir)]) == 3
-    assert not _items_dir(run_dir).exists() or not any(_items_dir(run_dir).rglob("*.json"))
+    assert not any(_items_dir(run_dir).rglob("*.json"))
     assert not (run_dir / "manifest.json").exists()
-    assert read_json_file(run_dir / "run.json")["status"] == "started"
+    assert load_run(run_dir)["status"] == "started"
 
 
 def test_resolved_lead_url_replaces_the_source_url(run_dir: Path) -> None:
@@ -147,7 +140,7 @@ def test_resolved_lead_url_replaces_the_source_url(run_dir: Path) -> None:
 
 
 def test_crash_mid_commit_leaves_run_unfinalized_and_rerun_completes(
-    run_dir: Path, monkeypatch: pytest.MonkeyPatch
+    run_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     real = pool.write_text_atomic
 
@@ -157,12 +150,15 @@ def test_crash_mid_commit_leaves_run_unfinalized_and_rerun_completes(
     monkeypatch.setattr(pool, "write_text_atomic", broken)  # seen.txt 是第三步写入
     assert cli.main(["finalize", "--run", str(run_dir)]) == 5
     assert (run_dir / "manifest.json").exists()
-    assert read_json_file(run_dir / "run.json")["status"] == "started"
+    assert load_run(run_dir)["status"] == "started"
     assert (run_dir / "nd-error.log").is_file()
 
     monkeypatch.setattr(pool, "write_text_atomic", real)
     assert cli.main(["finalize", "--run", str(run_dir)]) == 0
-    assert read_json_file(run_dir / "run.json")["status"] == "finalized"
+    assert load_run(run_dir)["status"] == "finalized"
+    capsys.readouterr()
+    assert cli.main(["finalize", "--run", str(run_dir)]) == 0
+    assert "already finalized" in capsys.readouterr().out
 
 
 def test_refuses_to_overwrite_an_item_of_another_finalized_run(
@@ -177,16 +173,12 @@ def test_refuses_to_overwrite_an_item_of_another_finalized_run(
         / (f"261021/261020.openai-发布新一代推理模型-api-价格下调-60.{reuters}.json")
     )
     existing.parent.mkdir(parents=True)
-    existing.write_text('{"run_id": "20200101-000000"}', encoding="utf-8")
+    original = b'{"run_id": "20200101-000000"}'
+    existing.write_bytes(original)
     assert cli.main(["finalize", "--run", str(run_dir)]) == 5
     assert "refusing to overwrite" in capsys.readouterr().err
-
-
-def test_finalizing_twice_is_a_no_op(run_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert cli.main(["finalize", "--run", str(run_dir)]) == 0
-    capsys.readouterr()
-    assert cli.main(["finalize", "--run", str(run_dir)]) == 0
-    assert "already finalized" in capsys.readouterr().out
+    assert existing.read_bytes() == original
+    assert not (run_dir / "manifest.json").exists()
 
 
 def test_nothing_kept_goes_check_leads_check_finalize(
@@ -198,12 +190,13 @@ def test_nothing_kept_goes_check_leads_check_finalize(
     capsys.readouterr()
     assert cli.main(["check", "--run", str(run_dir)]) == 0
     assert "next: leads" in capsys.readouterr().out
-    assert cli.main(["leads", "--run", str(run_dir), "--no-fetch"]) == 0
-    out = capsys.readouterr().out
-    assert "next: finalize" in out and "enriched-1" not in out
-    assert cli.main(["check", "--run", str(run_dir)]) == 0
-    out = capsys.readouterr().out
-    assert "next: finalize" in out and "enriched-1" not in out
+    for command in (
+        ["leads", "--run", str(run_dir), "--no-fetch"],
+        ["check", "--run", str(run_dir)],
+    ):
+        assert cli.main(command) == 0
+        out = capsys.readouterr().out
+        assert "next: finalize" in out and "enriched-1" not in out, command
     step = next_step(run_dir, load_run(run_dir))
     assert "finalize" in step and "enriched" not in step
     assert cli.main(["finalize", "--run", str(run_dir)]) == 0

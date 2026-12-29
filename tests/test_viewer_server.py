@@ -8,14 +8,10 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from viewer_helpers import hex_id, item_doc, write_run
+from viewer_helpers import ITEM, FakeTime, viewer_app
 
 from newsviewer.api import App
-from newsviewer.config import load_settings
-from newsviewer.index import Library
 from newsviewer.server import MAX_BODY, Activity, Handler
-
-ITEM = hex_id(0xA1)
 
 
 class FakeSocket:
@@ -32,21 +28,10 @@ class FakeSocket:
         self.sent += data
 
 
-class FakeClock:
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
 @pytest.fixture
 def app(tmp_path: Path) -> Iterator[App]:
-    pool = tmp_path / "pool"
-    write_run(pool, "20261021-080000", [item_doc(ITEM, "第一条")])
-    library = Library(pool, refresh_s=0)
-    yield App(library, load_settings(pool), port=8765, instance="inst", on_shutdown=lambda: None)
-    library.close()
+    with viewer_app(tmp_path) as app:
+        yield app
 
 
 def exchange(app: App, raw: bytes, activity: Activity | None = None) -> tuple[bytes, Any]:
@@ -58,9 +43,9 @@ def exchange(app: App, raw: bytes, activity: Activity | None = None) -> tuple[by
 
 
 def test_a_request_is_translated_and_stamps_activity(app: App) -> None:
-    clock = FakeClock()
-    activity = Activity(clock=clock)
-    clock.now = 50.0
+    t = FakeTime()
+    activity = Activity(clock=t.clock)
+    t.sleep(50)
     head, data = exchange(
         app, b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n\r\n", activity
     )

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pytest
+from viewer_helpers import FakeTime
 
 from newsviewer import __version__, lifecycle
 from newsviewer.api import Request
@@ -37,17 +39,20 @@ def info(
     )
 
 
-def answering(pool: Path, instance: str) -> Any:
-    """一个健康检查函数：恰好有一个存活的服务（`instance`）应答。"""
+@dataclass
+class FakeServer:
+    pool: Path
+    instance: str | None = None
+    posted: list[int] = field(default_factory=list)
 
-    def probe(port: int) -> dict[str, Any] | None:
-        return {"app": "news-viewer", "instance": instance, "pool": str(pool)}
+    def probe(self, port: int) -> dict[str, Any] | None:
+        if self.instance is None:
+            return None
+        return {"app": "news-viewer", "instance": self.instance, "pool": str(self.pool)}
 
-    return probe
-
-
-def silent(port: int) -> dict[str, Any] | None:
-    return None
+    def post(self, port: int) -> None:
+        self.posted.append(port)
+        self.instance = None
 
 
 class FakeChild:
@@ -57,17 +62,6 @@ class FakeChild:
 
     def poll(self) -> int | None:
         return self.code
-
-
-class FakeTime:
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def clock(self) -> float:
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        self.now += seconds
 
 
 def test_server_info_round_trip_and_owner_only_removal(tmp_path: Path) -> None:
@@ -91,51 +85,30 @@ def test_up_reuses_a_live_server(tmp_path: Path) -> None:
     def spawn(pool: Path, port: int) -> FakeChild:
         raise AssertionError("a live server must be reused")
 
-    result = up(tmp_path, 8765, 10, spawn=spawn, probe=answering(tmp_path, "one"))
+    server = FakeServer(tmp_path, "one")
+    result = up(tmp_path, 8765, 10, spawn=spawn, probe=server.probe)
     assert result == (info(tmp_path), True)
-    assert running(tmp_path, probe=answering(tmp_path, "one")) == info(tmp_path)
+    assert running(tmp_path, probe=server.probe) == info(tmp_path)
 
 
-def test_up_starts_a_server_when_the_recorded_one_is_gone(tmp_path: Path) -> None:
-    write_server_info(tmp_path, info(tmp_path, "stale"))
-    fresh = info(tmp_path, "fresh", port=8766)
+@pytest.mark.parametrize(
+    ("version", "live", "new_port", "shutdowns"),
+    [
+        pytest.param(__version__, "other", 8766, [], id="stale-record"),
+        pytest.param("1.0.0", "old", 8765, [8765], id="old-version"),
+    ],
+)
+def test_up_replaces_a_server_only_stopping_its_own_instance(
+    tmp_path: Path, version: str, live: str, new_port: int, shutdowns: list[int]
+) -> None:
+    write_server_info(tmp_path, info(tmp_path, "old", version=version))
+    server = FakeServer(tmp_path, live)
+    fresh = info(tmp_path, "fresh", port=new_port)
 
     def spawn(pool: Path, port: int) -> FakeChild:
         assert port == 8765
-        write_server_info(pool, fresh)  # 子进程开始提供服务后会做的事
-        return FakeChild()
-
-    t = FakeTime()
-    result = up(
-        tmp_path,
-        8765,
-        10,
-        spawn=spawn,
-        probe=answering(tmp_path, "fresh"),
-        sleep=t.sleep,
-        clock=t.clock,
-    )
-    assert result == (fresh, False)
-
-
-def test_up_replaces_a_server_from_another_version(tmp_path: Path) -> None:
-    # 例如升级前从旧目录启动的服务：它的页面文件可能已经不在了
-    write_server_info(tmp_path, info(tmp_path, "old", version="1.0.0"))
-    fresh = info(tmp_path, "fresh")
-    live: list[str | None] = ["old"]
-    posted: list[int] = []
-
-    def probe(port: int) -> dict[str, Any] | None:
-        instance = live[0]
-        return None if instance is None else answering(tmp_path, instance)(port)
-
-    def post(port: int) -> None:
-        posted.append(port)
-        live[0] = None  # 旧服务收到请求后退出
-
-    def spawn(pool: Path, port: int) -> FakeChild:
         write_server_info(pool, fresh)
-        live[0] = "fresh"
+        server.instance = "fresh"
         return FakeChild()
 
     t = FakeTime()
@@ -144,64 +117,50 @@ def test_up_replaces_a_server_from_another_version(tmp_path: Path) -> None:
         8765,
         10,
         spawn=spawn,
-        probe=probe,
-        post=post,
+        probe=server.probe,
+        post=server.post,
         sleep=t.sleep,
         clock=t.clock,
     )
     assert result == (fresh, False)
-    assert posted == [8765]
+    assert server.posted == shutdowns
 
 
-def test_up_reports_a_child_that_exits_while_starting(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("exit_code", "reason"),
+    [(1, r"server\.log"), (None, "did not answer within 10s")],
+    ids=["child-exited", "timeout"],
+)
+def test_up_reports_start_failure(tmp_path: Path, exit_code: int | None, reason: str) -> None:
     t = FakeTime()
-    with pytest.raises(StartFailed, match="server.log"):
+    with pytest.raises(StartFailed, match=reason):
         up(
             tmp_path,
             8765,
             10,
-            spawn=lambda pool, port: FakeChild(code=1),
-            probe=silent,
+            spawn=lambda pool, port: FakeChild(code=exit_code),
+            probe=FakeServer(tmp_path).probe,
             sleep=t.sleep,
             clock=t.clock,
         )
-
-
-def test_up_gives_up_after_the_start_timeout(tmp_path: Path) -> None:
-    t = FakeTime()
-    with pytest.raises(StartFailed, match="did not answer within 10s"):
-        up(
-            tmp_path,
-            8765,
-            10,
-            spawn=lambda pool, port: FakeChild(),
-            probe=silent,
-            sleep=t.sleep,
-            clock=t.clock,
-        )
-    assert t.now >= 10
+    if exit_code is None:
+        assert t.now >= 10
 
 
 def test_down(tmp_path: Path) -> None:
-    assert down(tmp_path, probe=silent) is False
+    server = FakeServer(tmp_path)
+    assert down(tmp_path, probe=server.probe) is False
     write_server_info(tmp_path, info(tmp_path))
-    assert down(tmp_path, probe=silent) is False
+    assert down(tmp_path, probe=server.probe) is False
     assert read_server_info(tmp_path) is None  # 过期的记录被清理掉
 
     write_server_info(tmp_path, info(tmp_path))
-    alive = [True]
-    posted: list[int] = []
-
-    def probe(port: int) -> dict[str, Any] | None:
-        return answering(tmp_path, "one")(port) if alive[0] else None
-
-    def post(port: int) -> None:
-        posted.append(port)
-        alive[0] = False
-
+    server.instance = "one"
     t = FakeTime()
-    assert down(tmp_path, probe=probe, post=post, sleep=t.sleep, clock=t.clock) is True
-    assert posted == [8765]
+    assert (
+        down(tmp_path, probe=server.probe, post=server.post, sleep=t.sleep, clock=t.clock) is True
+    )
+    assert server.posted == [8765]
 
 
 def test_watch_idle_stops_an_idle_server() -> None:

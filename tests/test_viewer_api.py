@@ -2,19 +2,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
-from viewer_helpers import hex_id, item_doc, write_run
+from viewer_helpers import ITEM, OTHER, hex_id, viewer_app
 
 from newsviewer.api import App, Request
-from newsviewer.config import load_settings
-from newsviewer.index import Library
 
-ITEM = hex_id(0xA1)
-OTHER = hex_id(0xA2)
 UNKNOWN = hex_id(0xFFF)
 HOST = {"host": "127.0.0.1:8765"}
 WRITE = {**HOST, "x-news-viewer": "1"}
@@ -23,34 +19,14 @@ WRITE = {**HOST, "x-news-viewer": "1"}
 @dataclass
 class Env:
     app: App
-    shutdowns: list[bool] = field(default_factory=list)
+    shutdowns: list[bool]
 
 
 @pytest.fixture
 def env(tmp_path: Path) -> Iterator[Env]:
-    pool = tmp_path / "pool"
-    write_run(
-        pool,
-        "20261021-080000",
-        [item_doc(ITEM, "第一条", importance=0.9), item_doc(OTHER, "第二条", importance=0.3)],
-    )
-    static = tmp_path / "static"
-    (static / "vendor").mkdir(parents=True)
-    (static / "index.html").write_text("<!doctype html><title>t</title>", encoding="utf-8")
-    (static / "app.js").write_text("export {};", encoding="utf-8")
-    (tmp_path / "secret.txt").write_text("not for the browser", encoding="utf-8")
-    library = Library(pool, refresh_s=0)
     shutdowns: list[bool] = []
-    app = App(
-        library,
-        load_settings(pool),
-        port=8765,
-        instance="inst",
-        on_shutdown=lambda: shutdowns.append(True),
-        static_dir=static,
-    )
-    yield Env(app, shutdowns)
-    library.close()
+    with viewer_app(tmp_path, lambda: shutdowns.append(True)) as app:
+        yield Env(app, shutdowns)
 
 
 def call(
@@ -97,10 +73,8 @@ def test_list_items_and_its_parameters(env: Env) -> None:
     status, page = call(env.app, "GET", "/api/items")
     assert status == 200 and page["total"] == 2
     assert [r["id"] for r in page["items"]] == [ITEM, OTHER]
-    assert call(env.app, "GET", "/api/items", view="nope")[0] == 400
-    assert call(env.app, "GET", "/api/items", offset="-1")[0] == 400
-    assert call(env.app, "GET", "/api/items", limit="abc")[0] == 400
-    assert call(env.app, "GET", "/api/items", view="collection")[0] == 400
+    for query in ({"view": "nope"}, {"offset": "-1"}, {"limit": "abc"}, {"view": "collection"}):
+        assert call(env.app, "GET", "/api/items", headers=HOST, **query)[0] == 400, query
     _, page = call(env.app, "GET", "/api/items", limit="1")
     assert len(page["items"]) == 1 and page["total"] == 2
     _, page = call(env.app, "GET", "/api/items", limit="100000")  # 截到上限，而不是拒绝
@@ -128,9 +102,8 @@ def test_unread_page_continues_after_opening_its_last_item(env: Env) -> None:
 
 def test_state_validation(env: Env) -> None:
     url = f"/api/items/{ITEM}/state"
-    assert call(env.app, "PATCH", url, b"{not json")[0] == 400
-    assert call(env.app, "PATCH", url, {})[0] == 400
-    assert call(env.app, "PATCH", url, {"starred": "yes"})[0] == 400
+    for body in (b"{not json", {}, {"starred": "yes"}):
+        assert call(env.app, "PATCH", url, body)[0] == 400, body
     _, state = call(env.app, "PATCH", url, {"hidden": True, "read": True})
     assert state["hidden_at"] and state["read_at"]
 
@@ -182,7 +155,12 @@ def test_shutdown_and_unknown_routes(env: Env) -> None:
     assert call(env.app, "DELETE", "/api/meta")[0] == 405
 
 
-def test_static_files_and_containment(env: Env) -> None:
+def test_static_files_and_containment(env: Env, tmp_path: Path) -> None:
+    static = tmp_path / "static"
+    (static / "vendor").mkdir(parents=True)
+    (static / "index.html").write_text("<!doctype html><title>t</title>", encoding="utf-8")
+    (static / "app.js").write_text("export {};", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("not for the browser", encoding="utf-8")
     resp = env.app.handle(Request("GET", "/", {}, HOST))
     assert resp.status == 200 and resp.content_type.startswith("text/html")
     assert resp.headers["Cache-Control"] == "no-cache"

@@ -11,14 +11,12 @@ from urllib.parse import parse_qs
 
 import pytest
 from helpers import (
+    enriched_run,
     pin_clock,
     prepared_run,
     read_json_file,
-    sample_enriched,
-    sample_triage,
     started_run,
-    write_enriched,
-    write_triage,
+    update_profile,
 )
 from viewer_helpers import CREATED, hex_id, item_doc
 
@@ -33,13 +31,6 @@ from newsviewer import poolread
 WECHAT_OK = net.Response("", 200, "application/json", b'{"code":0,"data":{"errno":0}}')
 WECHAT_REJECTED = net.Response("", 200, "application/json", b'{"code":1}')
 BARK_OK = net.Response("", 200, "application/json", b'{"code":200}')
-
-
-@pytest.fixture
-def pool(tmp_path: Path) -> Path:
-    root = tmp_path / "pool"
-    assert cli.main(["init"]) == 0
-    return root
 
 
 @pytest.fixture
@@ -61,18 +52,11 @@ def _wechat_messages(post: Mock) -> list[tuple[str, str]]:
 
 
 def configure(pool: Path, **cfg: Any) -> None:
-    path = pool / "profile" / "config.json"
-    profile = read_json_file(path)
-    profile["push"] = cfg
-    write_json_atomic(path, profile)
+    update_profile(pool, push=cfg)
 
 
 def ready(pool: Path, monkeypatch: pytest.MonkeyPatch, *args: str) -> Path:
-    run = prepared_run(pool, monkeypatch, *args)
-    write_triage(run, sample_triage(run))
-    assert cli.main(["leads", "--run", str(run), "--no-fetch"]) == 0
-    write_enriched(run, sample_enriched(run))
-    return run
+    return enriched_run(prepared_run(pool, monkeypatch, *args))
 
 
 @pytest.fixture

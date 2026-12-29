@@ -15,34 +15,22 @@ from newsdigest.files import (
 )
 
 
-def test_write_json_atomic_roundtrip_no_temp_left(tmp_path: Path) -> None:
+def test_atomic_write_preserves_the_last_good_file_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path = tmp_path / "a" / "x.json"
     write_json_atomic(path, {"标题": 1})
     assert read_json(path) == {"标题": 1}
     assert "标题" in path.read_text(encoding="utf-8")
-    assert [p.name for p in path.parent.iterdir()] == ["x.json"]
-
-
-def test_failed_replace_keeps_original_and_removes_temp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "x.json"
-    write_json_atomic(path, {"v": 1})
 
     def boom(src: str, dst: object) -> None:
         raise OSError("disk full")
 
     monkeypatch.setattr(files.os, "replace", boom)
-    with pytest.raises(OSError):
-        write_json_atomic(path, {"v": 2})
-    assert read_json(path) == {"v": 1}
-    assert [p.name for p in tmp_path.iterdir()] == ["x.json"]
-
-
-def test_agent_json_tolerates_bom_and_one_fence(tmp_path: Path) -> None:
-    path = tmp_path / "triage.json"
-    path.write_text('\ufeff```json\n{"events": [], "drop": []}\n```\n', encoding="utf-8")
-    assert load_agent_json(path) == {"events": [], "drop": []}
+    with pytest.raises(OSError, match="disk full"):
+        write_json_atomic(path, {"标题": 2})
+    assert read_json(path) == {"标题": 1}
+    assert list(path.parent.iterdir()) == [path]
 
 
 def test_agent_json_error_keeps_real_line_numbers(tmp_path: Path) -> None:
@@ -65,10 +53,12 @@ def test_agent_json_rejects_trailing_text(tmp_path: Path) -> None:
 
 def test_agent_jsonl_reports_each_bad_line(tmp_path: Path) -> None:
     path = tmp_path / "enriched-1.jsonl"
-    path.write_text('```jsonl\n{"id": "a"}\n{"id": "b",}\n\n{"id": "c"}\n```\n', encoding="utf-8")
+    path.write_text(
+        '```jsonl\n{"id": "a"}\n{"id": "b",}\n\n{"id": "c"}\n{\n```\n', encoding="utf-8"
+    )
     rows, problems = load_agent_jsonl(path)
     assert [lineno for lineno, _ in rows] == [2, 5]
-    assert [(p.file, p.line) for p in problems] == [("enriched-1.jsonl", 3)]
+    assert [(p.file, p.line) for p in problems] == [(path.name, 3), (path.name, 6)]
 
 
 def test_read_jsonl_loose_skips_unusable_lines(tmp_path: Path) -> None:

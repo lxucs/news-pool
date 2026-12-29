@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from datetime import timedelta, timezone
+from collections.abc import Callable
 
 import pytest
-from helpers import FIXTURES, fixture_text
+from helpers import CST, FIXTURES, fixture_text
 
 from newsdigest.adapters import (
     WSCN_SOURCE_NAME,
@@ -19,10 +19,8 @@ from newsdigest.adapters import (
 )
 from newsdigest.normalize import parse_time
 
-CST = timezone(timedelta(hours=8))
 
-
-def _assert_rows(rows: list[dict], *, with_source: bool) -> None:
+def _assert_rows(rows: list[dict], *, with_source: bool = True) -> None:
     assert rows, "fixture produced no rows"
     for row in rows:
         assert row["url"].startswith("http")
@@ -33,35 +31,38 @@ def _assert_rows(rows: list[dict], *, with_source: bool) -> None:
             assert row["source"]
 
 
-@pytest.mark.parametrize("name", ["rss_qbitai.xml", "atom_v2ex.xml", "rss_sina.xml"])
-def test_feed_fixtures_parse(name: str) -> None:
+@pytest.mark.parametrize(
+    "name, prefix",
+    [
+        ("rss_qbitai.xml", "https://www.qbitai.com/"),
+        ("atom_v2ex.xml", "https://www.v2ex.com/t/"),  # 选用 alternate 页面链接
+        ("rss_sina.xml", "http://go.rss.sina.com.cn/"),
+    ],
+)
+def test_feed_fixtures_parse(name: str, prefix: str) -> None:
     title, rows = parse_feed(fixture_text(name))
     assert title
     assert len(rows) == 3
     _assert_rows(rows, with_source=False)
-
-
-def test_atom_links_are_alternate_pages() -> None:
-    _, rows = parse_feed(fixture_text("atom_v2ex.xml"))
-    assert all("v2ex.com" in row["url"] for row in rows)
+    assert all(row["url"].startswith(prefix) for row in rows)
 
 
 def test_gnews_fixture_strips_outlet_suffix() -> None:
     rows = parse_gnews(fixture_text("gnews_search.xml"))
-    _assert_rows(rows, with_source=True)
+    _assert_rows(rows)
     for row in rows:
         assert not row["title"].endswith(f" - {row['source']}")
 
 
 def test_hn_fixture_uses_link_domain_as_source() -> None:
     rows = parse_hn(fixture_text("hn_search.json"))
-    _assert_rows(rows, with_source=True)
+    _assert_rows(rows)
     assert all("." in row["source"] for row in rows)
 
 
 def test_wscn_fixture() -> None:
     rows = parse_wscn(fixture_text("wscn_articles.json"))
-    _assert_rows(rows, with_source=True)
+    _assert_rows(rows)
     assert {row["source"] for row in rows} == {WSCN_SOURCE_NAME}
 
 
@@ -69,7 +70,7 @@ def test_wscn_fixture() -> None:
     not (FIXTURES / "gdelt_artlist.json").exists(), reason="GDELT was rate-limited at capture"
 )
 def test_gdelt_fixture() -> None:
-    _assert_rows(parse_gdelt(fixture_text("gdelt_artlist.json")), with_source=True)
+    _assert_rows(parse_gdelt(fixture_text("gdelt_artlist.json")))
 
 
 @pytest.mark.skipif(
@@ -83,32 +84,23 @@ def test_wechat_article_page() -> None:
     assert parse_time(page["published_at"], CST) is not None
 
 
-def test_ordinary_article_page_uses_meta_tags() -> None:
+def test_qbitai_capture_uses_meta_tags_and_visible_date() -> None:
     page = parse_article_page(fixture_text("article_qbitai.html"), "https://www.qbitai.com/x", CST)
     assert page["title"]
     assert page["source"]
-
-
-def test_qbitai_capture_yields_its_visible_date_and_time() -> None:
-    # 从线上抓取的页面保留了 `<span class="date">` 和 `<span class="time">`
-    # （见 fixtures/README.md）；页面没有机器可读的发布时间，而下方的相关文章列表里
-    # 还有别的 `class="time"` span，里面只有日期。
-    page = parse_article_page(fixture_text("article_qbitai.html"), "https://www.qbitai.com/x", CST)
+    # 只有可见的日期和时间，相关文章列表里还有别的 class="time" span。
     assert page["published_at"] == "2026-10-21T10:37:39+08:00"
 
 
-def _page(body: str) -> str:
-    return f"<html><head><title>T</title></head><body>{body}</body></html>"
+def _published(body: str = "", *, head: str = "") -> str:
+    html = f"<html><head><title>T</title>{head}</head><body>{body}</body></html>"
+    return parse_article_page(html, "https://news.example.com/a", CST)["published_at"]
 
 
-# 页面可见日期的兜底解析。第一种是 qbitai 的真实标记，其余是手写的。
+# 页面可见日期的兜底解析，使用最小 HTML 片段覆盖不同标记。
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
-        (
-            '<span class="date">2026-10-21</span>\n  <span class="time">10:37:39</span>',
-            "2026-10-21T10:37:39+08:00",
-        ),
         (
             '<span class="date">2026-10-21</span><span class="time">10:37</span>',
             "2026-10-21T10:37:00+08:00",
@@ -130,7 +122,6 @@ def _page(body: str) -> str:
         ),
     ],
     ids=[
-        "qbitai-date-and-time",
         "time-without-seconds",
         "slash-date",
         "chinese-date-with-prefix",
@@ -140,8 +131,7 @@ def _page(body: str) -> str:
     ],
 )
 def test_article_page_visible_date_fallback(body: str, expected: str) -> None:
-    page = parse_article_page(_page(body), "https://news.example.com/a", CST)
-    assert page["published_at"] == expected
+    assert _published(body) == expected
 
 
 def test_machine_readable_time_wins_over_the_visible_date() -> None:
@@ -149,8 +139,7 @@ def test_machine_readable_time_wins_over_the_visible_date() -> None:
         '<time datetime="2026-10-20T09:30:00+08:00">Oct 20</time>'
         '<span class="date">2026-10-21</span><span class="time">10:37:39</span>'
     )
-    page = parse_article_page(_page(body), "https://news.example.com/a", CST)
-    assert page["published_at"] == "2026-10-20T09:30:00+08:00"
+    assert _published(body) == "2026-10-20T09:30:00+08:00"
 
 
 @pytest.mark.parametrize(
@@ -163,8 +152,7 @@ def test_machine_readable_time_wins_over_the_visible_date() -> None:
     ],
 )
 def test_article_page_without_a_date_has_no_publish_time(body: str) -> None:
-    page = parse_article_page(_page(body), "https://news.example.com/a", CST)
-    assert page["published_at"] == ""
+    assert _published(body) == ""
 
 
 # 普通文章页上常见的发布时间标记。这些页面是按真实标记形态手写的最小文档
@@ -183,9 +171,7 @@ def test_article_page_without_a_date_has_no_publish_time(body: str) -> None:
     ],
 )
 def test_article_page_publish_time_fallbacks(head: str) -> None:
-    html = f"<html><head><title>T</title>{head}</head><body></body></html>"
-    page = parse_article_page(html, "https://news.example.com/a", CST)
-    assert parse_time(page["published_at"], CST) == parse_time("2026-10-20T09:30:00+08:00", CST)
+    assert _published(head=head) == "2026-10-20T09:30:00+08:00"
 
 
 def test_article_published_time_meta_wins_over_fallbacks() -> None:
@@ -193,8 +179,7 @@ def test_article_published_time_meta_wins_over_fallbacks() -> None:
         '<meta property="article:published_time" content="2026-10-20T01:00:00+08:00">'
         '<meta name="pubdate" content="2026-10-19T01:00:00+08:00">'
     )
-    page = parse_article_page(html, "https://news.example.com/a", CST)
-    assert parse_time(page["published_at"], CST) == parse_time("2026-10-20T01:00:00+08:00", CST)
+    assert _published(head=html) == "2026-10-20T01:00:00+08:00"
 
 
 def test_captcha_page_is_recognised() -> None:
@@ -203,19 +188,19 @@ def test_captcha_page_is_recognised() -> None:
 
 
 # 反例：遇到拦截页或接口变了时，解析器看到的就是这些内容。
-@pytest.mark.parametrize("text", ["<html><body>blocked</body></html>", "plain text, not XML"])
-def test_feed_rejects_non_feeds(text: str) -> None:
-    with pytest.raises(ParseError):
-        parse_feed(text)
-
-
 @pytest.mark.parametrize(
     "parser, text",
-    [(parse_hn, "{}"), (parse_wscn, '{"data": {}}'), (parse_gdelt, "Please limit requests")],
+    [
+        (parse_feed, "<html><body>blocked</body></html>"),
+        (parse_feed, "plain text, not XML"),
+        (parse_hn, "{}"),
+        (parse_wscn, '{"data": {}}'),
+        (parse_gdelt, "Please limit requests"),
+    ],
 )
-def test_json_adapters_reject_unexpected_shapes(parser: object, text: str) -> None:
+def test_adapters_reject_unexpected_shapes(parser: Callable[[str], object], text: str) -> None:
     with pytest.raises(ParseError):
-        parser(text)  # type: ignore[operator]
+        parser(text)
 
 
 def test_article_text_takes_the_body_paragraphs_of_a_real_page() -> None:

@@ -59,15 +59,35 @@ def pin_clock(monkeypatch: pytest.MonkeyPatch, when: datetime) -> None:
     monkeypatch.setattr(clock, "now", lambda tz: when.astimezone(tz))
 
 
+def write_coverage(pool: Path, until: datetime, *sources: str) -> None:
+    """写一次已落盘的每日运行，指定来源都成功抓到了 until。"""
+    window = ((until - timedelta(days=1)).isoformat(), until.isoformat())
+    write_run(
+        pool,
+        until.strftime("%Y%m%d-%H%M%S"),
+        sources=dict.fromkeys(sources, window),
+        fetch_ok=dict.fromkeys(sources, True),
+    )
+
+
 def started_run(pool: Path, *argv: str) -> Path:
-    """`init`（幂等）+ 带额外参数的 `start`；返回新的运行目录。"""
-    assert cli.main(["init", "--pool", str(pool)]) == 0
+    """按需初始化新闻池，再带额外参数执行 `start`。"""
+    if not (pool / "profile").is_dir():
+        assert cli.main(["init", "--pool", str(pool)]) == 0
     assert cli.main(["start", "--pool", str(pool), *argv]) == 0
     return sorted((pool / "runs").iterdir())[-1]
 
 
 def read_json_file(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def update_profile(pool: Path, **changes: Any) -> None:
+    """替换测试新闻池中已有 profile 的指定顶层字段。"""
+    path = pool / "profile" / "config.json"
+    settings = read_json_file(path)
+    settings.update(changes)
+    path.write_text(json.dumps(settings, ensure_ascii=False), encoding="utf-8")
 
 
 def write_candidates(run_dir: Path, source_id: str, rows: list[dict[str, Any]] | str) -> None:
@@ -182,3 +202,23 @@ def sample_enriched(run_dir: Path) -> list[dict[str, Any]]:
 def write_enriched(run_dir: Path, rows: list[dict[str, Any]], n: int = 1) -> None:
     text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
     (run_dir / f"enriched-{n}.jsonl").write_text(text, encoding="utf-8")
+
+
+def enriched_run(
+    run_dir: Path, triage: dict | None = None, enriched: list[dict] | None = None
+) -> Path:
+    """从 prepare 后的运行走到写完摘要，允许用自定义数据替换样例。"""
+    write_triage(run_dir, sample_triage(run_dir) if triage is None else triage)
+    assert cli.main(["check", "--run", str(run_dir)]) == 0
+    assert cli.main(["leads", "--run", str(run_dir), "--no-fetch"]) == 0
+    write_enriched(run_dir, sample_enriched(run_dir) if enriched is None else enriched)
+    return run_dir
+
+
+def finish_run(
+    run_dir: Path, triage: dict | None = None, enriched: list[dict] | None = None
+) -> None:
+    """让端到端测试和阅读器契约测试经过相同的校验与落盘流程。"""
+    enriched_run(run_dir, triage, enriched)
+    assert cli.main(["check", "--run", str(run_dir)]) == 0
+    assert cli.main(["finalize", "--run", str(run_dir)]) == 0

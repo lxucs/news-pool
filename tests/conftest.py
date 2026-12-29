@@ -31,3 +31,12 @@ def _isolated_pool(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.delenv("SERVERCHAN_SENDKEY", raising=False)
     monkeypatch.delenv("BARK_DEVICE_KEY", raising=False)
     return pool
+
+
+@pytest.fixture
+def pool(_isolated_pool: Path) -> Path:
+    """只为需要默认 profile 的测试初始化新闻池。"""
+    from newsdigest import cli
+
+    assert cli.main(["init", "--pool", str(_isolated_pool)]) == 0
+    return _isolated_pool

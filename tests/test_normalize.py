@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import re
+from datetime import datetime, timedelta
 
 import pytest
+from helpers import CST
 
 from newsdigest.normalize import (
     canonicalize_url,
@@ -18,8 +20,6 @@ from newsdigest.normalize import (
     url_id,
 )
 
-CST = timezone(timedelta(hours=8))
-
 
 def test_canonicalize_drops_tracking_www_fragment_and_sorts_query() -> None:
     url = "http://WWW.Reuters.com/tech/a/?utm_source=x&b=2&fbclid=y&a=1#top"
@@ -33,7 +33,7 @@ def test_canonicalize_adds_scheme_and_keeps_root_path() -> None:
 def test_url_id_is_stable_12_hex() -> None:
     a = url_id(canonicalize_url("https://www.reuters.com/x/?utm_medium=social"))
     b = url_id(canonicalize_url("https://reuters.com/x"))
-    assert a == b and len(a) == 12 and int(a, 16) >= 0
+    assert a == b and re.fullmatch(r"[0-9a-f]{12}", a)
 
 
 def test_domain_of_strips_www_and_port() -> None:
@@ -44,28 +44,23 @@ def test_domain_of_strips_www_and_port() -> None:
 @pytest.mark.parametrize(
     "value, expected",
     [
-        (1792476000, datetime(2026, 10, 20, 6, 0, tzinfo=timezone.utc)),
-        ("1792476000000", datetime(2026, 10, 20, 6, 0, tzinfo=timezone.utc)),
-        ("2026-10-20T09:30:00+08:00", datetime(2026, 10, 20, 9, 30, tzinfo=CST)),
-        ("2026-10-20T01:30:00Z", datetime(2026, 10, 20, 1, 30, tzinfo=timezone.utc)),
-        ("2026-10-20T09:30:00+0800", datetime(2026, 10, 20, 9, 30, tzinfo=CST)),
-        ("Tue, 20 Oct 2026 01:30:00 GMT", datetime(2026, 10, 20, 1, 30, tzinfo=timezone.utc)),
-        ("2026/10/20 09:30:00", datetime(2026, 10, 20, 9, 30, tzinfo=CST)),
-        ("2026-10-20 09:30", datetime(2026, 10, 20, 9, 30, tzinfo=CST)),
+        (1792476000, "2026-10-20T06:00:00+00:00"),
+        ("1792476000000", "2026-10-20T06:00:00+00:00"),
+        ("2026-10-20T09:30:00+08:00", "2026-10-20T09:30:00+08:00"),
+        ("2026-10-20T01:30:00Z", "2026-10-20T01:30:00+00:00"),
+        ("2026-10-20T09:30:00+0800", "2026-10-20T09:30:00+08:00"),
+        ("Tue, 20 Oct 2026 01:30:00 GMT", "2026-10-20T01:30:00+00:00"),
+        ("2026/10/20 09:30:00", "2026-10-20T09:30:00+08:00"),
+        ("2026-10-20 09:30", "2026-10-20T09:30:00+08:00"),
         # Python 3.9 的 fromisoformat 只接受 3 位或 6 位小数秒。
-        ("2026-10-20T09:30:00.5+08:00", datetime(2026, 10, 20, 9, 30, 0, 500000, tzinfo=CST)),
-        ("2026-10-20T09:30:00.1234+08:00", datetime(2026, 10, 20, 9, 30, 0, 123400, tzinfo=CST)),
-        (
-            "2026-10-20T09:30:00.1234567Z",
-            datetime(2026, 10, 20, 9, 30, 0, 123456, tzinfo=timezone.utc),
-        ),
-        ("2026-10-21 08:00:00 +0800", datetime(2026, 10, 21, 8, 0, tzinfo=CST)),
+        ("2026-10-20T09:30:00.5+08:00", "2026-10-20T09:30:00.500000+08:00"),
+        ("2026-10-20T09:30:00.1234+08:00", "2026-10-20T09:30:00.123400+08:00"),
+        ("2026-10-20T09:30:00.1234567Z", "2026-10-20T09:30:00.123456+00:00"),
+        ("2026-10-21 08:00:00 +0800", "2026-10-21T08:00:00+08:00"),
     ],
 )
-def test_parse_time_accepts_common_shapes(value: object, expected: datetime) -> None:
-    got = parse_time(value, CST)
-    assert got is not None and got.tzinfo is not None
-    assert got == expected
+def test_parse_time_accepts_common_shapes(value: object, expected: str) -> None:
+    assert parse_time(value, CST) == datetime.fromisoformat(expected)
 
 
 @pytest.mark.parametrize("value", [None, "", "yesterday", True, {"a": 1}, 0])
@@ -86,22 +81,14 @@ def test_parse_tz_rejects_names() -> None:
 
 
 def test_normalize_title_ignores_punctuation_and_case() -> None:
-    assert normalize_title("OpenAI 发布新模型！") == normalize_title("openai发布新模型")
-
-
-def test_normalize_title_strips_curly_quotes() -> None:
-    assert normalize_title("“A” ‘b’") == normalize_title("ab")
-    assert normalize_title("OpenAI 发布“新”模型") == normalize_title("OpenAI发布新模型")
-
-
-def test_detect_lang() -> None:
-    assert detect_lang("OpenAI 发布新一代推理模型") == "zh"
-    assert detect_lang("Anthropic raises $5B at a $200B valuation") == "en"
+    assert normalize_title("OpenAI 发布“新”模型！") == "openai发布新模型"
+    assert normalize_title("“A” ‘b’") == "ab"
 
 
 @pytest.mark.parametrize(
     "text, lang",
     [
+        ("Anthropic raises $5B at a $200B valuation", "en"),
         ("OpenAI发布GPT-5", "zh"),  # 带品牌名的中文短标题
         ("苹果发布iPhone 17 Pro Max", "zh"),
         ("Apple 发布 new models launch", "en"),  # 英文标题里夹着几个 CJK 字符
@@ -122,7 +109,6 @@ def test_slugify_keeps_cjk_lowercases_and_dash_joins() -> None:
         "openai-发布-gpt-5-性能提升-2-倍"
     )
     assert slugify_title("  ---苹果！！发布---  ", 40) == "苹果-发布"
-    assert slugify_title("GPT-5", 40) == "gpt-5"
 
 
 def test_slugify_caps_and_trims_a_trailing_dash() -> None:

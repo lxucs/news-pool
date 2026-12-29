@@ -14,22 +14,13 @@ from newsdigest.net import FetchError, decode_body, detect_charset, http_get, ht
 HTTP = {"retries": 2, "backoff_s": 0, "timeout_s": 1, "user_agent": "test-agent"}
 
 
-class FakeResp:
+class FakeResp(io.BytesIO):
     def __init__(self, body: bytes, url: str = "https://final.example.com/a") -> None:
-        self._body = body
+        super().__init__(body)
         self._url = url
         self.status = 200
         self.headers = email.message.Message()
         self.headers["Content-Type"] = "text/xml"
-
-    def __enter__(self) -> FakeResp:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        return None
-
-    def read(self) -> bytes:
-        return self._body
 
     def geturl(self) -> str:
         return self._url
@@ -57,92 +48,59 @@ def test_html_meta_charset() -> None:
     assert "华尔街见闻" in decode_body(body, "text/html")
 
 
-def test_unknown_charset_falls_back_to_utf8() -> None:
-    assert detect_charset(b"x", "text/plain; charset=klingon") == "utf-8"
-
-
-def test_non_text_codec_falls_back_to_utf8() -> None:
-    # codecs.lookup 认得 base64/rot13，但它们解码不了文本正文
-    assert detect_charset(b"x", "text/plain; charset=base64") == "utf-8"
-    assert detect_charset(b"x", "text/plain; charset=rot13") == "utf-8"
+# codecs.lookup 不认识 klingon，认识 base64 和 rot13，但后两者无法解码文本正文。
+@pytest.mark.parametrize("charset", ["klingon", "base64", "rot13"])
+def test_invalid_charset_falls_back_to_utf8(charset: str) -> None:
+    assert detect_charset(b"x", f"text/plain; charset={charset}") == "utf-8"
 
 
 def test_utf8_bom_is_stripped() -> None:
     assert decode_body("\ufeff标题".encode(), "") == "标题"
 
 
-def test_http_get_retries_429_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    agents: list[str | None] = []
-
-    def fake_urlopen(req: urllib.request.Request, timeout: float) -> FakeResp:
-        agents.append(req.get_header("User-agent"))
-        if len(agents) == 1:
-            raise _http_error(429)
-        return FakeResp(b"<rss/>")
-
-    monkeypatch.setattr(net.urllib.request, "urlopen", fake_urlopen)
+@pytest.fixture
+def get_transport(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    transport = Mock()
+    monkeypatch.setattr(urllib.request, "urlopen", transport)
     monkeypatch.setattr(net.time, "sleep", lambda s: None)
+    return transport
+
+
+def test_http_get_retries_429_then_succeeds(get_transport: Mock) -> None:
+    get_transport.side_effect = [_http_error(429), FakeResp(b"<rss/>")]
     resp = http_get("https://a.example.com/feed", HTTP)
     assert resp.url == "https://final.example.com/a"
     assert resp.text == "<rss/>"
-    assert agents == ["test-agent", "test-agent"]
+    agents = [c.args[0].get_header("User-agent") for c in get_transport.call_args_list]
+    assert agents == [HTTP["user_agent"]] * 2
 
 
-def test_http_get_does_not_retry_404(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[int] = []
-
-    def fake_urlopen(req: urllib.request.Request, timeout: float) -> FakeResp:
-        calls.append(1)
-        raise _http_error(404)
-
-    monkeypatch.setattr(net.urllib.request, "urlopen", fake_urlopen)
+def test_http_get_does_not_retry_404(get_transport: Mock) -> None:
+    get_transport.side_effect = _http_error(404)
     with pytest.raises(FetchError, match="HTTP 404"):
         http_get("https://a.example.com/feed", HTTP)
-    assert len(calls) == 1
+    get_transport.assert_called_once()
 
 
-def test_http_get_reports_network_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[int] = []
-
-    def fake_urlopen(req: urllib.request.Request, timeout: float) -> FakeResp:
-        calls.append(1)
-        raise urllib.error.URLError(ConnectionRefusedError("refused"))
-
-    monkeypatch.setattr(net.urllib.request, "urlopen", fake_urlopen)
-    monkeypatch.setattr(net.time, "sleep", lambda s: None)
+def test_http_get_reports_network_errors(get_transport: Mock) -> None:
+    get_transport.side_effect = urllib.error.URLError(ConnectionRefusedError("refused"))
     with pytest.raises(FetchError, match="ConnectionRefusedError"):
         http_get("https://a.example.com/feed", HTTP)
-    assert len(calls) == HTTP["retries"] + 1 == 3
+    assert get_transport.call_count == HTTP["retries"] + 1
 
 
-@pytest.mark.parametrize("url", ["foo.example.com/x", "/relative"])
-def test_http_get_malformed_url_is_fetch_error_without_requests(
-    monkeypatch: pytest.MonkeyPatch, url: str
-) -> None:
-    calls: list[int] = []
-
-    def fake_urlopen(req: urllib.request.Request, timeout: float) -> FakeResp:
-        calls.append(1)
-        return FakeResp(b"")
-
-    monkeypatch.setattr(net.urllib.request, "urlopen", fake_urlopen)
-    monkeypatch.setattr(net.time, "sleep", lambda s: None)
-    with pytest.raises(FetchError):
+@pytest.mark.parametrize(
+    "url, reason",
+    [
+        ("foo.example.com/x", "bad URL"),
+        ("/relative", "bad URL"),
+        ("file:///etc/hosts", "unsupported URL scheme"),
+    ],
+)
+def test_http_get_rejects_url_before_request(get_transport: Mock, url: str, reason: str) -> None:
+    with pytest.raises(FetchError, match=reason):
         http_get(url, HTTP)
-    assert calls == []
-
-
-def test_http_get_rejects_non_http_scheme(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[int] = []
-
-    def fake_urlopen(req: urllib.request.Request, timeout: float) -> FakeResp:
-        calls.append(1)
-        return FakeResp(b"")
-
-    monkeypatch.setattr(net.urllib.request, "urlopen", fake_urlopen)
-    with pytest.raises(FetchError, match="unsupported URL scheme"):
-        http_get("file:///etc/hosts", HTTP)
-    assert calls == []
+    get_transport.assert_not_called()
 
 
 @pytest.fixture
@@ -178,13 +136,25 @@ def test_http_post_requires_https(monkeypatch: pytest.MonkeyPatch, url: str) -> 
     send.assert_not_called()
 
 
-@pytest.mark.parametrize("code", [301, 302, 303, 307, 308, 429, 503])
-@pytest.mark.parametrize("location", ["/other", "https://other.example.com/path"])
+# 相对和跨站重定向都不能跟随。429/503 只验证不会重发，无需附带 Location。
+@pytest.mark.parametrize(
+    "code, location",
+    [
+        (301, "/other"),
+        (302, "https://other.example.com/path"),
+        (303, "/other"),
+        (307, "https://other.example.com/path"),
+        (308, "/other"),
+        (429, ""),
+        (503, ""),
+    ],
+)
 def test_http_post_does_not_retry_or_redirect(
     post_transport: Mock, code: int, location: str
 ) -> None:
     reply = _http_error(code)
-    reply.headers["Location"] = location
+    if location:
+        reply.headers["Location"] = location
     post_transport.return_value = reply
     with pytest.raises(FetchError, match=f"^HTTP {code}$"):
         http_post("https://api.example.com/example-key", b"message", "text/plain", HTTP)

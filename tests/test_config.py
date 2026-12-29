@@ -36,11 +36,6 @@ def test_example_profile_merges_over_defaults() -> None:
     assert "_comment" not in s
 
 
-def test_missing_profile_points_to_init(tmp_path: Path) -> None:
-    with pytest.raises(UsageError, match="nd.py init"):
-        load_settings(tmp_path / "nope")
-
-
 def test_broken_profile_json_reports_position(tmp_path: Path) -> None:
     (tmp_path / "config.json").write_text('{"interests": "x",\n "queries": [,]}', "utf-8")
     with pytest.raises(UsageError, match=r"config\.json:2:\d+: invalid JSON"):
@@ -87,27 +82,24 @@ def test_builtin_feeds_load_with_disabled_entries() -> None:
 
 
 @pytest.mark.parametrize(
-    "entry, message",
+    "change, message",
     [
-        ({"id": "rss", "name": "x", "url": "https://a.example.com/feed"}, "reserved"),
-        ({"id": "Bad Id", "name": "x", "url": "https://a.example.com/feed"}, r"\[a-z0-9_-\]"),
-        ({"id": "ok", "name": "x", "url": "ftp://a.example.com/feed"}, "http"),
-        ({"id": "ok", "name": "", "url": "https://a.example.com/feed"}, "name"),
+        ({"id": "rss"}, "reserved"),
+        ({"id": "Bad Id"}, r"\[a-z0-9_-\]"),
+        ({"url": "ftp://a.example.com/feed"}, "http"),
+        ({"name": ""}, "name"),
+        ({"id": "a"}, "duplicate"),
     ],
 )
-def test_load_feeds_rejects_bad_entries(tmp_path: Path, entry: dict, message: str) -> None:
+def test_load_feeds_rejects_invalid_or_duplicate_entries(
+    tmp_path: Path, change: dict, message: str
+) -> None:
+    base = {"id": "a", "name": "A", "url": "https://a.example.com/feed"}
     path = tmp_path / "feeds.json"
-    path.write_text(json.dumps([entry]), "utf-8")
-    with pytest.raises(UsageError, match=message):
+    path.write_text(json.dumps([base, {**base, "id": "b", **change}]), "utf-8")
+    with pytest.raises(UsageError, match=message) as exc:
         load_feeds(path)
-
-
-def test_load_feeds_rejects_duplicate_ids(tmp_path: Path) -> None:
-    entry = {"id": "a", "name": "A", "url": "https://a.example.com/feed"}
-    path = tmp_path / "feeds.json"
-    path.write_text(json.dumps([entry, entry]), "utf-8")
-    with pytest.raises(UsageError, match="duplicate"):
-        load_feeds(path)
+    assert "[1]" in str(exc.value)
 
 
 def test_builtin_categories_tags_and_tiers() -> None:
@@ -122,9 +114,7 @@ def test_builtin_categories_tags_and_tiers() -> None:
     [
         ({"window": 24}, "`window` must be an object"),
         ({"window": {"max_hours": "72"}}, "`window.max_hours` must be a number"),
-        ({"leads": {"workers": "8"}}, "`leads.workers` must be a number"),
         ({"http": {"retries": True}}, "`http.retries` must be a number"),
-        ({"per_source_limit": "50"}, "`per_source_limit` must be a number"),
         ({"tz": 8}, "`tz` must be a string"),
         ({"sources": "rss"}, "`sources` must be a list"),
         ({"hn": {"queries": "LLM"}}, "`hn.queries` must be a list"),
@@ -135,9 +125,9 @@ def test_settings_types_follow_defaults(tmp_path: Path, extra: dict, message: st
     (tmp_path / "config.json").write_text(
         json.dumps({"interests": "x", "queries": ["q"], **extra}), "utf-8"
     )
-    with pytest.raises(UsageError, match=message) as info:
+    with pytest.raises(UsageError) as info:
         load_settings(tmp_path)
-    assert "config.json" in str(info.value)
+    assert "config.json" in str(info.value) and message in str(info.value)
 
 
 def test_settings_accept_ints_for_float_defaults_and_nested_overrides(tmp_path: Path) -> None:

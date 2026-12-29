@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -26,15 +27,15 @@ def _version(connection: sqlite3.Connection) -> int:
     return int(connection.execute("PRAGMA userdb.user_version").fetchone()[0])
 
 
-def test_a_new_database_is_migrated_once(tmp_path: Path) -> None:
+def test_reopening_a_migrated_database_preserves_data(tmp_path: Path) -> None:
     path = tmp_path / "viewer" / "viewer.db"
     latest = userdb.MIGRATIONS[-1][0]
-    first = userdb.connect(path)
-    assert _version(first) == latest
-    first.close()
-    second = userdb.connect(path)  # 重新打开时不能再跑一遍迁移
-    assert _version(second) == latest
-    second.close()
+    with closing(userdb.connect(path)) as first:
+        assert _version(first) == latest
+        userdb.set_flags(first, ID, starred=True, now=NOW)
+    with closing(userdb.connect(path)) as second:
+        assert _version(second) == latest
+        assert userdb.get_state(second, ID)["starred_at"] == NOW
 
 
 def test_flags_set_clear_and_keep_their_first_timestamp(conn: sqlite3.Connection) -> None:
@@ -89,13 +90,3 @@ def test_collections(conn: sqlite3.Connection) -> None:
         userdb.delete_collection(conn, cid)
     with pytest.raises(NotFound):
         userdb.add_to_collection(conn, cid, ID, now=NOW)
-
-
-def test_data_survives_reconnecting(tmp_path: Path) -> None:
-    path = tmp_path / "viewer" / "viewer.db"
-    first = userdb.connect(path)
-    userdb.set_flags(first, ID, starred=True, now=NOW)
-    first.close()
-    second = userdb.connect(path)
-    assert userdb.get_state(second, ID)["starred_at"] == NOW
-    second.close()

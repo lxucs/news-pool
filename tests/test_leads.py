@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from datetime import timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
 from helpers import (
+    CST,
     SAMPLE_NOW,
     fixture_bytes,
     fixture_text,
@@ -26,8 +26,6 @@ from newsdigest import cli, leads
 from newsdigest.adapters import parse_article_page
 from newsdigest.net import FetchError, Response
 from newsdigest.pool import load_run, save_run
-
-CST = timezone(timedelta(hours=8))
 
 
 @pytest.fixture
@@ -56,6 +54,20 @@ def test_leads_refuses_an_invalid_triage(run_dir: Path) -> None:
     assert not (run_dir / "enrich_input.json").exists()
 
 
+def _mock_article(monkeypatch: pytest.MonkeyPatch, domain: str, fixture: str) -> list[str]:
+    """只有指定来源返回文章，其余来源模拟拒绝访问。"""
+    calls: list[str] = []
+
+    def http_get(url: str, http_cfg: dict[str, Any], user_agent: str | None = None) -> Response:
+        calls.append(url)
+        if domain in url:
+            return Response(url, 200, "", fixture_bytes(fixture))
+        raise FetchError("HTTP 403")
+
+    monkeypatch.setattr(leads, "http_get", http_get)
+    return calls
+
+
 def test_thin_primaries_get_page_descriptions(
     run_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -64,15 +76,7 @@ def test_thin_primaries_get_page_descriptions(
     run["settings"]["leads"]["max"] = 2  # 只抓取最重要的两条
     save_run(run_dir, run)
     reuters, techcrunch = id_for(run_dir, "reuters.com"), id_for(run_dir, "techcrunch.com")
-    calls: list[str] = []
-
-    def http_get(url: str, http_cfg: dict[str, Any], user_agent: str | None = None) -> Response:
-        calls.append(url)
-        if "reuters.com" in url:
-            return Response(url, 200, "", fixture_bytes("article_qbitai.html"))
-        raise FetchError("HTTP 403")
-
-    monkeypatch.setattr(leads, "http_get", http_get)
+    calls = _mock_article(monkeypatch, "reuters.com", "article_qbitai.html")
     assert cli.main(["leads", "--run", str(run_dir)]) == 0
     assert len(calls) == 2
     page = parse_article_page(fixture_text("article_qbitai.html"), "https://x.example.com", CST)
@@ -178,12 +182,7 @@ def test_thin_description_falls_back_to_the_body_paragraphs(
     save_run(run_dir, run)
     bloomberg = id_for(run_dir, "bloomberg.com")  # 样例里 39 字：素材太少
 
-    def http_get(url: str, http_cfg: dict[str, Any], user_agent: str | None = None) -> Response:
-        if "bloomberg.com" in url:
-            return Response(url, 200, "", fixture_bytes("article_qbitai_body.html"))
-        raise FetchError("HTTP 403")
-
-    monkeypatch.setattr(leads, "http_get", http_get)
+    _mock_article(monkeypatch, "bloomberg.com", "article_qbitai_body.html")
     assert cli.main(["leads", "--run", str(run_dir)]) == 0
     items = {i["id"]: i for i in read_json_file(run_dir / "enrich_input.json")["items"]}
     text = items[bloomberg]["text"]

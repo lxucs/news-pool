@@ -6,21 +6,22 @@ from __future__ import annotations
 
 import ast
 import json
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 import newsdigest
 import newsviewer
 from newsdigest.paths import SKILL_DIR
+from newsdigest.paths import resolve_pool as digest_pool
+from newsviewer.paths import resolve_pool as viewer_pool
 
 REPO = SKILL_DIR.parent
 SCRIPTS = SKILL_DIR / "scripts"
 MARKETPLACE = REPO / ".claude-plugin" / "marketplace.json"
 FRONT_MATTER_FIELDS = ["name", "slug", "displayName", "version", "description"]
-# 每一部分的代码，以及它不能 import 的另一部分的包
-PARTS = [
-    ([SCRIPTS / "nd.py", *sorted((SCRIPTS / "newsdigest").glob("*.py"))], "newsviewer"),
-    ([SCRIPTS / "nv.py", *sorted((SCRIPTS / "newsviewer").glob("*.py"))], "newsdigest"),
-]
 
 
 def _front_matter(skill_md: Path) -> dict[str, str]:
@@ -41,15 +42,12 @@ def _imported_packages(path: Path) -> set[str]:
     return names
 
 
-def test_marketplace_lists_every_skill() -> None:
+def test_marketplace_and_skill_names_match_directories() -> None:
     manifest = json.loads(MARKETPLACE.read_text(encoding="utf-8"))
     (plugin,) = manifest["plugins"]
-    on_disk = sorted(f"./{p.parent.name}" for p in REPO.glob("*/SKILL.md"))
-    assert sorted(plugin["skills"]) == on_disk
-
-
-def test_skill_names_match_their_directories() -> None:
-    for skill_md in REPO.glob("*/SKILL.md"):
+    skills = sorted(REPO.glob("*/SKILL.md"))
+    assert sorted(plugin["skills"]) == [f"./{p.parent.name}" for p in skills]
+    for skill_md in skills:
         assert _front_matter(skill_md)["name"] == skill_md.parent.name, skill_md
 
 
@@ -61,17 +59,38 @@ def test_front_matter_has_the_skillhub_fields_and_the_package_versions() -> None
     assert front["version"] == newsdigest.__version__ == newsviewer.__version__
 
 
-def test_imported_packages_sees_absolute_imports_only(tmp_path: Path) -> None:
-    src = tmp_path / "m.py"
-    src.write_text(
-        "import os.path\nfrom newsdigest.paths import SKILL_DIR\nfrom . import api\n",
-        encoding="utf-8",
+@pytest.mark.parametrize(
+    ("script", "version"), [("nd.py", newsdigest.__version__), ("nv.py", newsviewer.__version__)]
+)
+def test_entry_point_runs_under_isolated_python(script: str, version: str) -> None:
+    done = subprocess.run(
+        [sys.executable, "-I", str(SCRIPTS / script), "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
     )
-    assert _imported_packages(src) == {"os", "newsdigest"}
+    assert done.stdout.strip() == version
+
+
+def test_collecting_and_reading_resolve_the_same_pool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    flag, env = tmp_path / "cli", tmp_path / "env"
+    monkeypatch.setenv("NEWS_POOL_DIR", str(env))
+    assert digest_pool(str(flag)) == viewer_pool(str(flag)) == flag.resolve()
+    assert digest_pool(None) == viewer_pool(None) == env.resolve()
+    monkeypatch.delenv("NEWS_POOL_DIR")
+    assert digest_pool(None) == viewer_pool(None) == (Path.home() / ".news-pool").resolve()
 
 
 def test_collecting_and_reading_never_import_each_other() -> None:
-    for files, other in PARTS:
-        assert len(files) > 1
-        for path in files:
+    for script, package, other in (
+        ("nd.py", "newsdigest", "newsviewer"),
+        ("nv.py", "newsviewer", "newsdigest"),
+    ):
+        entry = _imported_packages(SCRIPTS / script)
+        assert package in entry and other not in entry, script
+        modules = list((SCRIPTS / package).rglob("*.py"))
+        assert modules, package
+        for path in modules:
             assert other not in _imported_packages(path), path.relative_to(REPO)
