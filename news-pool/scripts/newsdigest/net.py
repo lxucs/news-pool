@@ -1,4 +1,4 @@
-"""带重试、按字符集解码的 HTTP GET——唯一会建立网络连接的模块。"""
+"""唯一建立网络连接的模块：带重试的 HTTP GET 和只发一次的 HTTPS POST。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from http import HTTPStatus
 from typing import Any
 
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
@@ -21,7 +22,7 @@ _META_CHARSET_RE = re.compile(rb"<meta[^>]+charset=[\"']?([A-Za-z0-9_.:-]+)", re
 
 
 class FetchError(Exception):
-    """重试后仍失败的请求；str() 是简短的原因，例如 'HTTP 429'。"""
+    """请求失败；str() 是简短的原因，例如 'HTTP 429'。"""
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,29 @@ def http_get(url: str, http_cfg: dict[str, Any], user_agent: str | None = None) 
             break
         except (OSError, http.client.HTTPException) as exc:  # URLError、超时、连接被重置
             reason = _describe(exc)
+    raise FetchError(reason)
+
+
+def http_post(url: str, data: bytes, content_type: str, http_cfg: dict[str, Any]) -> Response:
+    """推送可能已送达，即使响应丢失也不重试。URL 可能含密钥，不随响应返回。"""
+    try:
+        headers = {"User-Agent": str(http_cfg["user_agent"]), "Content-Type": content_type}
+        request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        if request.type != "https" or not request.host:
+            raise ValueError("HTTPS endpoint required")
+        # 只装代理和 HTTPS 处理器，避免默认处理器自动跟随重定向。
+        opener = urllib.request.OpenerDirector()
+        opener.add_handler(urllib.request.ProxyHandler())
+        opener.add_handler(urllib.request.HTTPSHandler())
+        with opener.open(request, timeout=float(http_cfg["timeout_s"])) as resp:
+            if HTTPStatus.OK <= resp.status < HTTPStatus.MULTIPLE_CHOICES:
+                return Response("", resp.status, resp.headers.get("Content-Type", ""), resp.read())
+            reason = f"HTTP {resp.status}"
+    except urllib.error.HTTPError as exc:
+        reason = f"HTTP {exc.code}"
+    except Exception as exc:
+        # 解析 URL、发送和读取时的异常都可能夹带密钥，不能保留原消息或异常链。
+        reason = type(exc).__name__
     raise FetchError(reason)
 
 

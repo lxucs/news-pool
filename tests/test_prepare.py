@@ -320,6 +320,7 @@ def test_no_new_candidates_finalizes_an_empty_run(
     assert (run_dir / "seen.txt").read_text(encoding="utf-8") == ""
     out = capsys.readouterr().out
     assert "no new candidates" in out
+    assert "wechat push: skipped (empty digest)" in out
     assert out.splitlines()[-2:] == [f"[nd] run: {run_dir}", "[nd] next: open the viewer: nv.py up"]
 
 

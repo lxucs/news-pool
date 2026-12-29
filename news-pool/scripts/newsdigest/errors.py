@@ -27,4 +27,10 @@ class AllSourcesFailed(NdError):
     exit_code = 4
 
 
+class PushFailed(NdError):
+    """推送未确认成功，已入库的新闻不受影响。"""
+
+    exit_code = 6
+
+
 INTERNAL_ERROR_EXIT = 5

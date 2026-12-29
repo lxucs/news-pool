@@ -208,7 +208,9 @@ def test_nothing_kept_goes_check_leads_check_finalize(
     assert "finalize" in step and "enriched" not in step
     assert cli.main(["finalize", "--run", str(run_dir)]) == 0
     # 什么都没收进来：打开整个新闻池，而不是一次空运行
-    assert capsys.readouterr().out.splitlines()[-1] == "[nd] next: open the viewer: nv.py up"
+    report = capsys.readouterr().out
+    assert "wechat push: skipped (empty digest)" in report
+    assert report.splitlines()[-1] == "[nd] next: open the viewer: nv.py up"
     assert read_json_file(run_dir / "manifest.json")["items"] == []
     seen = (run_dir / "seen.txt").read_text(encoding="utf-8").splitlines()
     assert sorted(seen) == sorted(f"{rid} dropped" for rid in ids)

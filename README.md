@@ -1,12 +1,12 @@
 # news-pool 个性化新闻池
 
-**让你已经在用的 AI agent（Codex、Claude Code、WorkBuddy……）每天替你筛选新闻。** 它从订阅源和新闻检索里抓取新闻，筛掉无关的，合并重复的，按重要性打分，写好中文摘要，存成本地文件，你在浏览器里阅读。整个流程都在 agent 里完成，用的是你已经订阅的套餐额度：**不需要 API key，不按量付费。**
+**让你已经在用的 AI agent（Codex、Claude Code、WorkBuddy……）每天替你筛选新闻。** 它从订阅源和新闻检索里抓取新闻，筛掉无关的，合并重复的，按重要性打分，写好中文摘要，存成本地文件。你可以在浏览器里阅读，也可以把每天的要闻推送到微信或手机。筛选和摘要用的是你已经订阅的套餐额度，**不需要大模型 API key，不另按量付费。**
 
 [![CI](https://github.com/lxucs/news-pool/actions/workflows/ci.yml/badge.svg)](https://github.com/lxucs/news-pool/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)
 ![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen.svg)
-![API key: not needed](https://img.shields.io/badge/API%20key-not%20needed-brightgreen.svg)
+![LLM API key: not needed](https://img.shields.io/badge/LLM%20API%20key-not%20needed-brightgreen.svg)
 
 中文 | [English](README.en.md)
 
@@ -23,9 +23,9 @@
 
 脚本和 agent 之间只靠 JSON 文件交接，脚本从不调用任何大模型 API。这样一来：
 
-- **没有额外成本**：用的是你已经付过钱的 agent 套餐，不用申请 API key，也没有按次计费。
+- **收新闻没有额外成本**。用的是你已经付过钱的 agent 套餐，不用申请大模型 API key。
 - **零依赖**：只要 Python 3.9 以上，全是标准库，复制过去就能跑。
-- **数据在本地**：每条新闻一个 JSON 文件，放在 `~/.news-pool`；没有服务器，不需要账号设置。
+- **新闻池在本地**。每条新闻一个 JSON 文件，放在 `~/.news-pool`。收新闻和阅读都不用另设账号。
 - **不绑定 agent**：今天用 Codex，明天换 Claude Code，新闻池照样用。
 
 ## 不只是 AI 新闻
@@ -92,7 +92,7 @@ ln -s "$PWD/news-pool" ~/.workbuddy/skills/
 
 其他 harness 放进各自的 skills 目录即可，复制也行。手动安装的，以后 `git pull` 就是更新。
 
-抓取需要联网，沙箱型的 harness（例如 Codex）可能会请你放行；Google News 等来源要有相应的网络环境。阅读器只监听 127.0.0.1。
+抓取和推送需要联网，沙箱型的 harness（例如 Codex）可能会请你放行。Google News 等来源要有相应的网络环境。阅读器只监听 127.0.0.1。
 
 ## 使用
 
@@ -102,13 +102,26 @@ ln -s "$PWD/news-pool" ~/.workbuddy/skills/
 
 按 `↓` 或 `j` 打开当前列表的下一条新闻，按 `↑` 或 `k` 打开上一条。按 `?` 查看全部快捷键，再按 `?` 或 `Esc` 回到原来的条目。在搜索框、笔记或来源选择框里，上下方向键保留原有功能。打开收藏夹菜单或侧边导航抽屉时，也会暂停方向键翻条。
 
-数据都在新闻池里（默认 `~/.news-pool`，设置环境变量 `NEWS_POOL_DIR` 可以换位置）：
+**手机推送**默认关闭。开启微信推送后，默认按阅读器里的排名发送本次入库的全部新闻。点开卡片能看标题、摘要、详述、要点、为什么重要、来源和时间、分类、标签、重要度、原文链接和其他报道。简报太长会按顺序分成多条消息，每条都占用推送额度。第三方服务只接收新闻的公开内容，阅读器里的笔记、收藏和其他个人标记留在本地。
+
+1. 在 `news-pool/scripts/` 下运行 `python3 nd.py push --run <运行目录> --dry-run` 预览简报，无需密钥，也不会发送消息。
+2. 微信扫码登录 [Server酱 Turbo](https://sct.ftqq.com/)。`nd.py` 只从当前进程的环境变量 `SERVERCHAN_SENDKEY` 读取密钥，也可用 `push.serverchan_key_env` 指定其他变量名。运行 `python3 nd.py push --test` 发一条测试消息。微信服务号（通道 9）的卡片显示标题，点开看详情。
+3. 在 `<pool>/profile/config.json` 中加入 `"push": {"channel": "serverchan", "auto": true}`，每日新闻入库后就会自动推送。临时任务需手动发送，去掉预览命令中的 `--dry-run` 即可。推送失败不影响入库和阅读。
+
+变量缺失或为空白时，自动微信推送会跳过，手动发送和测试会报错，仍可离线预览。每次收新闻，agent 都会简要说明本次微信推送结果和原因。服务已受理不代表手机已收到。
+
+可以按标签筛选或为重要新闻开启单条快讯。`push.top_n` 默认为 `null`，不限条数。要限制条数，填正整数。已受理的简报和分段不会重发。确需补发修正版时，见 [`--correction` 用法](news-pool/references/push.md#已受理简报的修正版)。
+
+iPhone 用户也可以把 `channel` 改为 `bark`，设置环境变量 `BARK_DEVICE_KEY`，接收纯文本短通知，放不下的内容在本地阅读器里看。详见[推送配置和限制](news-pool/references/push.md)。
+
+新闻池默认在 `~/.news-pool`，设置环境变量 `NEWS_POOL_DIR` 可以换位置。
 
 | 位置 | 内容 |
 |---|---|
 | `<pool>/profile/` | 你的 profile：兴趣、检索词、订阅源 |
 | `<pool>/items/` | 条目：每条新闻一个 JSON 文件，写入后不再修改 |
 | `<pool>/runs/` | 每次运行的目录；`manifest.json` 是这次运行收进来的条目列表 |
+| `<pool>/push/` | 推送去重标记，避免重复发送 |
 | `<pool>/viewer/` | 阅读器的数据：星标、已读、隐藏、笔记和收藏夹都在 `viewer.db` 里 |
 
 格式的完整说明见 [`news-pool/references/schema.md`](news-pool/references/schema.md)。
@@ -124,6 +137,7 @@ flowchart LR
     E --> C["nd.py<br>校验、落盘"]
     C --> P[("新闻池")]
     P --> V["nv.py<br>阅读器"]
+    P -.-> N["nd.py push<br>手机推送（可选）"]
 ```
 
 - **订阅源**：RSS / Atom（每个示例 profile 自带一份列表）和华尔街见闻；**检索源**：Google News，按你的检索词搜；Hacker News 和 GDELT 也支持，默认不启用。

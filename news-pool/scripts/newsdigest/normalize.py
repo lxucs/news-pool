@@ -7,7 +7,7 @@ import html
 import re
 from datetime import datetime, timedelta, timezone, tzinfo
 from email.utils import parsedate_to_datetime
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 ID_HEX_CHARS = 12  # schema：条目 id = sha1(规范化 URL) 的前 12 位十六进制
 GOOGLE_NEWS_HOST = "news.google.com"  # Google News 条目的链接是这里的跳转地址
@@ -166,6 +166,45 @@ def canonicalize_url(url: str) -> str:
         if k.lower() not in TRACKING_PARAMS and not k.lower().startswith("utm_")
     )
     return urlunsplit(("https", netloc, path, urlencode(query), ""))
+
+
+_WEB_HOST = re.compile(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*")
+_LOCAL_SUFFIXES = (".local", ".localhost", ".localdomain", ".internal", ".lan", ".home", ".arpa")
+_PRIVATE_PATH = re.compile(
+    r"(?:^|[/;?&])(?:access[_-]?token|token|api[_-]?key|key|secret|password|session|auth)"
+    r"[/=:]",
+    re.I,
+)
+_ARTICLE_PARAMS = {"id", "p", "v", "aid", "article_id", "post_id", "story_id"}
+
+
+def public_article_url(url: str) -> str:
+    """推送给第三方的链接只保留网页域名、路径和常见文章编号，不复用去重用的 URL。"""
+    if "\\" in url or any(not c.isprintable() or c.isspace() for c in url):
+        return ""
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if parts.scheme not in {"http", "https"} or parts.username is not None:
+            return ""
+        # 不做 DNS 查询。只接受有域名的站点，排除 IP 字面量、内网后缀和推送密钥路径。
+        if not _WEB_HOST.fullmatch(host) or host.endswith(_LOCAL_SUFFIXES):
+            return ""
+        if host in {"api.day.app", "sctapi.ftqq.com"} or _PRIVATE_PATH.search(unquote(parts.path)):
+            return ""
+        netloc = f"{host}:{parts.port}" if parts.port is not None else host
+        # 链接还会嵌入 Markdown；括号、方括号和尖括号不能原样带入。
+        path = quote(parts.path, safe="/%:+-._~")
+        query = urlencode(
+            [
+                (k, v)
+                for k, v in parse_qsl(parts.query)
+                if k.lower() in _ARTICLE_PARAMS and re.fullmatch(r"[a-zA-Z0-9_-]+", v)
+            ]
+        )
+    except ValueError:
+        return ""
+    return urlunsplit((parts.scheme, netloc, path, query, ""))
 
 
 def url_id(canonical: str) -> str:

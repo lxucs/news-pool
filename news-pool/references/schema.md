@@ -18,6 +18,14 @@
     seen.txt                   本次运行标记为已处理的 id
     errors.json                最近一次校验失败的完整错误列表（通过后删除）
     nd-error.log               脚本内部错误的 traceback（如果出过错）
+  push/<run_id>/<channel>/     可选的推送去重标记，详见 push.md
+    digest.sent                渠道已受理整份简报。快讯为 alert-<排名>.sent
+    digest.pending             占位，发送中或结果未确认。快讯同理
+    digest.parts               多段消息的校验值，防止分段变化后按旧序号续发
+    digest-part-<序号>.sent    微信简报分段已受理。快讯为 alert-<排名>-part-<序号>.sent
+    digest-part-<序号>.pending  微信简报分段占位。快讯同理
+    digest-correction.sent     渠道已受理手动补发的修正版
+    digest-correction.pending  修正版占位，分段时同样使用 -part-<序号> 后缀
   viewer/                      阅读器（nv.py）自己的数据：viewer.db（星标、已读、隐藏、笔记、收藏夹）等；nd.py 不读写
 ```
 
@@ -25,6 +33,7 @@
 
 - **只增不改**：条目文件和已 finalize 的运行只写一次，全部原子写入。
 - **阅读器的索引 = 所有 `status: finalized` 的运行的 `manifest.json`**。没有被任何 finalized manifest 引用的条目文件是孤儿（来自中途失败的运行），忽略即可。
+- **推送记录**独立于运行和条目。微信简报或快讯分段时，序号从 1 开始，已受理的分段不会重发，全部受理后再标记整份消息。旧版的 `digest.sent` 仍覆盖所有分段，`digest.pending` 仍阻止继续发送，快讯同理。详见[推送和补发](push.md#预览手动推送和补发)。
 - 阅读器从 `run.json` 只读 `status` 和 `created_at`（= 条目的 `collected_at`）；`run.json` 的其他字段是 nd.py 内部的，随时可能变。
 - **`id`**：规范化 URL 的 sha1 前 12 位十六进制，永久稳定。阅读器的已读 / 收藏等标记以 id 为键，存在 `<pool>/viewer/` 里；nd.py 从不读写它。
 - **条目文件命名**：`items/<抓取日>/<发布日>.<slug>.<id>.json`。抓取日是 `collected_at` 的 `%y%m%d`，发布日是 `published_at` 的 `%y%m%d`；slug 由 `title_zh` 生成：小写，保留字母数字与 CJK 字符，其余连续字符折叠成一个 `-`，最长 `item_slug_max_chars`（默认 40）字，全空则用 `untitled`。id 保证文件名唯一；文件名是给人看的，阅读器用 manifest 的 `file` 字段定位条目文件。
@@ -78,7 +87,7 @@
 }
 ```
 
-`items` 按 importance 降序、同分时发布时间新的在前；`rank` 从 1 开始。阅读器展示一次运行只需要这个文件，点开详情再按条目的 `file` 字段读条目文件（旧运行的 manifest 没有 `file`，回退到 `items/<id>.json`）。
+`items` 按 importance 降序，同分时发布时间新的在前，两者都相同时按 id 升序。`rank` 从 1 开始。阅读器展示一次运行只需要这个文件，点开详情再按条目的 `file` 字段读条目文件（旧运行的 manifest 没有 `file`，回退到 `items/<id>.json`）。
 
 ## agent 写的文件
 

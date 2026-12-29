@@ -43,6 +43,7 @@ from .pool import (
     save_run,
     seen_ids,
 )
+from .push import after_finalize
 from .selection import KIND_FEED, KIND_SEARCH
 
 RECORDS_FILE = "records.json"
@@ -250,6 +251,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             pool_of(run_dir), run_dir, run, [], build_manifest(run, [], stats_out, finalized_at), []
         )
         say("no new candidates; the run is finalized with an empty digest")
+        say(f"wechat push: {after_finalize(run_dir, run, has_items=False)}")
         say(f"run: {run_dir}")
         say(viewer_hint(None))
         return 0

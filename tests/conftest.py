@@ -28,4 +28,6 @@ def _isolated_pool(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """绝不让测试碰到真实的 ~/.news-pool。"""
     pool = tmp_path / "pool"
     monkeypatch.setenv("NEWS_POOL_DIR", str(pool))
+    monkeypatch.delenv("SERVERCHAN_SENDKEY", raising=False)
+    monkeypatch.delenv("BARK_DEVICE_KEY", raising=False)
     return pool

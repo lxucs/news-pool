@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import clock
+from . import channels, clock
 from .config import PROFILE_CONFIG
 from .console import say
 from .errors import UsageError
@@ -103,6 +103,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 0
     settings, registry = load_profile(pool.profile_dir)
     say(f"profile: {settings['name']}: {settings['interests']}")
+    push = settings["push"]
+    if push["auto"]:
+        channel = push["channel"]
+        name = push[f"{channel}_key_env"]
+        state = "set" if channels.key_is_set(push) else "missing"
+        say(f"daily push: {channel} ({name} {state})")
     now = clock.now(parse_tz(settings["tz"]))
     runs = pool.runs()
     cov = coverage([run for _, run in runs])

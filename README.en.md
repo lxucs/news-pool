@@ -1,12 +1,12 @@
 # news-pool
 
-**Let the AI agent you already pay for (Codex, Claude Code, WorkBuddy…) sift through the news for you every day.** It pulls stories from feeds and news search, drops what you don't care about, merges duplicate coverage, ranks by importance and writes a summary for each story. The results are saved as local files that you read in your browser. The whole pipeline runs inside the agent on your existing subscription: **no API key, no pay-per-use billing.**
+**Let the AI agent you already pay for (Codex, Claude Code, WorkBuddy…) sift through the news for you every day.** It pulls stories from feeds and news search, drops what you don't care about, merges duplicate coverage, ranks by importance and writes a summary for each story. Read the results locally in your browser or get a daily digest on WeChat or your phone. Filtering and summarizing use your existing subscription, **with no LLM API key or additional usage charges.**
 
 [![CI](https://github.com/lxucs/news-pool/actions/workflows/ci.yml/badge.svg)](https://github.com/lxucs/news-pool/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)
 ![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen.svg)
-![API key: not needed](https://img.shields.io/badge/API%20key-not%20needed-brightgreen.svg)
+![LLM API key: not needed](https://img.shields.io/badge/LLM%20API%20key-not%20needed-brightgreen.svg)
 
 [中文](README.md) | English
 
@@ -25,9 +25,9 @@ So news-pool runs the whole pipeline inside the agent's harness:
 
 Scripts and agent hand off through JSON files only; the scripts never call an LLM API. That means:
 
-- **No extra cost**: it runs on the agent plan you already have. No API key, no metered billing.
+- **Collect news at no extra cost** with your existing agent plan. You don't need an LLM API key.
 - **No dependencies**: Python 3.9+ standard library only. Copy it anywhere and it runs.
-- **Your data stays local**: one JSON file per story under `~/.news-pool`. No server, no account.
+- **The pool lives on your computer** in `~/.news-pool`, with one JSON file per story. You can collect and read news without an additional account.
 - **Not tied to one agent**: use Codex today and Claude Code tomorrow on the same pool.
 
 ## Not just AI news
@@ -100,7 +100,7 @@ ln -s "$PWD/news-pool" ~/.workbuddy/skills/
 
 For other harnesses, put it in that harness's skills directory; copying works too. With a manual install, `git pull` updates it.
 
-Fetching needs network access, so a sandboxed harness (Codex, for example) may ask you to allow it, and sources such as Google News need a network that can reach them. The reader only listens on 127.0.0.1.
+Fetching news and sending notifications need network access, so a sandboxed harness (Codex, for example) may ask you to allow it. Sources such as Google News need a network that can reach them. The reader only listens on 127.0.0.1.
 
 ## Use
 
@@ -110,13 +110,26 @@ Fetching needs network access, so a sandboxed harness (Codex, for example) may a
 
 Press `↓` or `j` to open the next story in the current list and `↑` or `k` to open the previous one. Press `?` to see all shortcuts, then `?` or `Esc` to return to the same story. The arrow keys keep their usual behavior in the search box, note editor, and source selector. Arrow-key navigation also pauses while the collections menu or navigation drawer is open.
 
-Everything lives in the pool (`~/.news-pool` by default; set `NEWS_POOL_DIR` to move it):
+**Phone notifications** are off by default. Once enabled, the WeChat digest includes every story saved in the run, in the same ranked order as the reader. Tap a card to see headlines, summaries, synopses, key points, why each story matters, sources, publication times, categories, tags, importance scores, original links and related coverage. The script sends long digests in order across several messages, each counting toward your quota. Only public story details go to the delivery service. Notes, collections and other personal reader data stay local.
+
+1. From `news-pool/scripts/`, run `python3 nd.py push --run <run-directory> --dry-run` to preview a digest without credentials or sending anything.
+2. Sign in to [Server酱 Turbo](https://sct.ftqq.com/) with WeChat. `nd.py` reads the key only from the current process's `SERVERCHAN_SENDKEY` environment variable. Use `push.serverchan_key_env` to specify a different variable name. Run `python3 nd.py push --test` to send one test message. The WeChat service account (channel 9) shows a title card. Tap it to read the full message.
+3. Add `"push": {"channel": "serverchan", "auto": true}` to `<pool>/profile/config.json` for automatic delivery after each daily run saves its stories. For one-off runs, send manually by dropping `--dry-run` from the preview command. Delivery failures don't affect storage or the reader.
+
+If the variable is missing or blank, the script skips automatic WeChat delivery. Manual sends and tests report an error, and offline previews still work. After each collection run, the agent briefly reports the WeChat outcome and the reason. Service acceptance doesn't guarantee delivery to your phone.
+
+You can filter by tag or turn on individual alerts for important stories. `push.top_n` defaults to `null` for all stories. Set it to a positive integer to cap the count. The script skips any digest or individual part the service has already accepted. To send a revised digest, see [`--correction`](news-pool/references/push.md#已受理简报的修正版) (Chinese).
+
+For short, plain-text notifications on iPhone, set `channel` to `bark` and supply `BARK_DEVICE_KEY` as an environment variable. The local reader still shows the full details when a notification runs out of space. See [configuration and limits](news-pool/references/push.md) (Chinese).
+
+The pool lives in `~/.news-pool` by default. Set `NEWS_POOL_DIR` to move it.
 
 | Path | Contents |
 |---|---|
 | `<pool>/profile/` | Your profile: interests, search queries, feeds |
 | `<pool>/items/` | One JSON file per story, never modified after it is written |
 | `<pool>/runs/` | One directory per run; `manifest.json` lists the stories it added |
+| `<pool>/push/` | Delivery records to prevent duplicate notifications |
 | `<pool>/viewer/` | The reader's data: stars, read state, hidden stories, notes and collections in `viewer.db` |
 
 The full format is in [`news-pool/references/schema.md`](news-pool/references/schema.md) (Chinese).
@@ -132,6 +145,7 @@ flowchart LR
     E --> C["nd.py<br>validate, write"]
     C --> P[("pool")]
     P --> V["nv.py<br>reader"]
+    P -.-> N["nd.py push<br>phone notifications (optional)"]
 ```
 
 - **Feeds**: RSS / Atom (each example profile ships its own list) and 华尔街见闻 (Wallstreetcn). **Search**: Google News, using your queries; Hacker News and GDELT are supported but off by default.

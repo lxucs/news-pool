@@ -9,13 +9,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 
-from . import __version__, fetch, finalize, leads, prepare, runs, status, validate
+from . import __version__, fetch, finalize, leads, prepare, push, runs, status, validate
 from .console import error
 from .errors import INTERNAL_ERROR_EXIT, NdError, UsageError
 from .paths import resolve_pool
 
 CRASH_LOG = "nd-error.log"
-COMMAND_MODULES = (runs, fetch, prepare, validate, leads, finalize, status)
+COMMAND_MODULES = (runs, fetch, prepare, validate, leads, finalize, push, status)
 
 
 class NdParser(argparse.ArgumentParser):

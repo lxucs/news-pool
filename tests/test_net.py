@@ -4,11 +4,12 @@ import email.message
 import io
 import urllib.error
 import urllib.request
+from unittest.mock import Mock
 
 import pytest
 
 from newsdigest import net
-from newsdigest.net import FetchError, decode_body, detect_charset, http_get
+from newsdigest.net import FetchError, decode_body, detect_charset, http_get, http_post
 
 HTTP = {"retries": 2, "backoff_s": 0, "timeout_s": 1, "user_agent": "test-agent"}
 
@@ -142,3 +143,66 @@ def test_http_get_rejects_non_http_scheme(monkeypatch: pytest.MonkeyPatch) -> No
     with pytest.raises(FetchError, match="unsupported URL scheme"):
         http_get("file:///etc/hosts", HTTP)
     assert calls == []
+
+
+@pytest.fixture
+def post_transport(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    # 保留 urllib 的请求和响应处理过程，尤其是它对重定向的处理。
+    monkeypatch.setattr(urllib.request, "getproxies", dict)
+    transport = Mock()
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", transport)
+    return transport
+
+
+def test_http_post_omits_url_and_uses_http_settings(post_transport: Mock) -> None:
+    url = "https://api.example.com/example-key"
+    post_transport.return_value = FakeResp(b"ok", url)
+    resp = http_post(url, b"message", "text/plain", HTTP)
+    post_transport.assert_called_once()
+    request = post_transport.call_args.args[0]
+    assert request.get_method() == "POST"
+    assert request.full_url == url
+    assert request.data == b"message"
+    assert request.get_header("Content-type") == "text/plain"
+    assert request.get_header("User-agent") == HTTP["user_agent"]
+    assert request.timeout == HTTP["timeout_s"]
+    assert resp == net.Response("", 200, "text/xml", b"ok")
+
+
+@pytest.mark.parametrize("url", ["http://api.example.com/path", "file:///example", "/example"])
+def test_http_post_requires_https(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    send = Mock()
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", send)
+    with pytest.raises(FetchError, match="^ValueError$"):
+        http_post(url, b"message", "text/plain", HTTP)
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308, 429, 503])
+@pytest.mark.parametrize("location", ["/other", "https://other.example.com/path"])
+def test_http_post_does_not_retry_or_redirect(
+    post_transport: Mock, code: int, location: str
+) -> None:
+    reply = _http_error(code)
+    reply.headers["Location"] = location
+    post_transport.return_value = reply
+    with pytest.raises(FetchError, match=f"^HTTP {code}$"):
+        http_post("https://api.example.com/example-key", b"message", "text/plain", HTTP)
+    post_transport.assert_called_once()
+    assert reply.closed
+
+
+@pytest.mark.parametrize("stage", ["send", "read"])
+def test_http_post_drops_exception_details(post_transport: Mock, stage: str) -> None:
+    url = "https://api.example.com/example-key"
+    error = OSError(f"{url} message")
+    if stage == "send":
+        post_transport.side_effect = error
+    else:
+        reply = FakeResp(b"")
+        post_transport.return_value = reply
+        post_transport.return_value.read = Mock(side_effect=error)
+    with pytest.raises(FetchError, match="^OSError$") as caught:
+        http_post(url, b"message", "text/plain", HTTP)
+    assert caught.value.__context__ is None
+    post_transport.assert_called_once()

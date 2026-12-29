@@ -23,5 +23,16 @@
   "gnews": {"hl": "zh-CN", "gl": "CN", "ceid": "CN:zh-Hans", "queries": []},
   "hn": {"min_points": 10, "queries": []},
   "gdelt": {"min_interval_s": 5, "queries": []},
+  "push": {
+    "auto": false,
+    "channel": "serverchan",
+    "serverchan_key_env": "SERVERCHAN_SENDKEY",
+    "bark_key_env": "BARK_DEVICE_KEY",
+    "top_n": null,
+    "tags": [],
+    "min_importance": 0,
+    "alerts": false,
+    "alert_threshold": 0.85
+  },
   "output": {"max_problems": 20, "report_top": 5}
 }

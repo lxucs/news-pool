@@ -149,3 +149,28 @@ def test_settings_accept_ints_for_float_defaults_and_nested_overrides(tmp_path: 
     )
     s = load_settings(tmp_path)
     assert s["min_importance"] == 1 and s["leads"]["workers"] == 2 and s["leads"]["max"] == 30
+
+
+@pytest.mark.parametrize(
+    "push",
+    [
+        {"channel": "unknown"},
+        {"auto": "yes"},
+        {"tags": [""]},
+        {"min_importance": -0.01},
+        {"alert_threshold": 1.1},
+        {"top_n": 0},
+        {"top_n": 1.5},
+        {"top_n": True},
+        {"serverchan_key_env": "not an env name"},
+        {"bark_key_env": "SERVERCHAN_SENDKEY"},
+        {"sendkey": "example-value"},
+    ],
+)
+def test_invalid_push_settings_fail_before_snapshot(tmp_path: Path, push: dict) -> None:
+    (tmp_path / "config.json").write_text(
+        json.dumps({"interests": "x", "push": push}), encoding="utf-8"
+    )
+    with pytest.raises(UsageError, match="push") as exc:
+        load_settings(tmp_path)
+    assert "example-value" not in str(exc.value)

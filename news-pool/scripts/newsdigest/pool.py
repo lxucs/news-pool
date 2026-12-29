@@ -63,6 +63,21 @@ def pool_of(run_dir: Path) -> Pool:
     return Pool(run_dir.resolve().parent.parent)
 
 
+def load_item(pool: Pool, entry: dict[str, Any]) -> dict[str, Any] | None:
+    """从清单定位新闻详情，兼容 2.0。文件缺失或损坏时仍可展示清单里的内容。"""
+    root = pool.items_dir.resolve()
+    path = (root / (entry.get("file") or f"{entry['id']}.json")).resolve()
+    if root not in path.parents:
+        raise UsageError("manifest item path is outside items/")
+    try:
+        item = read_json(path)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(item, dict) or item.get("id") != entry["id"]:
+        raise UsageError("manifest and item ids do not match")
+    return item
+
+
 def load_run(run_dir: Path) -> dict[str, Any]:
     path = run_dir / RUN_FILE
     if not path.is_file():
@@ -234,16 +249,16 @@ def item_relpath(item: dict[str, Any], slug_max: int) -> str:
     return f"{fetched}/{published}.{slug}.{item['id']}.json"
 
 
+def news_order(item: dict[str, Any]) -> tuple[float, float, str]:
+    """条目和清单使用阅读器同一抓取日的顺序，旧清单在时间相同时可能仍是录入顺序。"""
+    importance = item["importance"] if "importance" in item else item["metrics"]["importance"]
+    return -float(importance), -from_iso(item["published_at"]).timestamp(), item["id"]
+
+
 def build_manifest(
     run: dict[str, Any], items: list[dict[str, Any]], stats: dict[str, Any], finalized_at: str
 ) -> dict[str, Any]:
-    ordered = sorted(
-        items,
-        key=lambda it: (
-            -float(it["metrics"]["importance"]),
-            -from_iso(it["published_at"]).timestamp(),
-        ),
-    )
+    ordered = sorted(items, key=news_order)
     by_category: dict[str, int] = {}
     for item in ordered:
         by_category[item["category"]] = by_category.get(item["category"], 0) + 1

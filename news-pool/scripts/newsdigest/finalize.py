@@ -24,6 +24,7 @@ from .pool import (
     require_open,
     require_stage,
 )
+from .push import after_finalize
 from .validate import (
     FLAG_KEYS,
     RunContext,
@@ -46,6 +47,7 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     run = ctx.run
     if run.get("status") == STATUS_FINALIZED:
         say(f"run {run['run_id']} is already finalized; nothing to do")
+        say("wechat push: skipped (already finalized; no new send)")
         return 0
     require_open(run)
     require_stage(run, STAGE_LEADS, "run `leads` first")
@@ -71,7 +73,8 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     finalized_at = clock.now(parse_tz(run["settings"]["tz"])).isoformat()
     manifest = build_manifest(run, items, stats, finalized_at)
     commit_run(pool_of(ctx.run_dir), ctx.run_dir, run, items, manifest, seen)
-    _report(ctx, manifest)
+    wechat = after_finalize(ctx.run_dir, run, has_items=bool(items))
+    _report(ctx, manifest, wechat)
     return 0
 
 
@@ -134,7 +137,7 @@ def build_item(
     }
 
 
-def _report(ctx: RunContext, manifest: dict[str, Any]) -> None:
+def _report(ctx: RunContext, manifest: dict[str, Any], wechat: str) -> None:
     stats = manifest["stats"]
     top = int(ctx.run["settings"]["output"]["report_top"])
     say(
@@ -155,5 +158,6 @@ def _report(ctx: RunContext, manifest: dict[str, Any]) -> None:
     for message in manifest["warnings"]:
         warn(message)
     say(f"manifest: {ctx.run_dir / MANIFEST_FILE}")
+    say(f"wechat push: {wechat}")
     say(f"run: {ctx.run_dir}")
     say(viewer_hint(manifest["run_id"] if stats["items"] else None))

@@ -22,6 +22,7 @@ CATEGORIES_FILE = "categories.json"
 RESOURCE_FILES = (FEEDS_FILE, TAGS_FILE, TIERS_FILE, CATEGORIES_FILE)
 # 检索式 adapter；defaults.json 里各有一节设置，其中的 `queries` 非空时替换 profile 的 queries。
 SEARCH_ADAPTERS = ("gnews", "hn", "gdelt")
+PUSH_CHANNELS = ("serverchan", "bark")
 
 # 命令行赋予了特殊含义的词；订阅源不能用它们作 id。
 RESERVED_SOURCE_IDS = frozenset({"rss", "none", "wscn", "gnews", "hn", "gdelt", "links", "manual"})
@@ -65,6 +66,8 @@ def load_settings(profile_dir: Path) -> dict[str, Any]:
     settings.setdefault("name", profile_dir.name)
     settings.setdefault("queries", [])
     problems = _type_problems(defaults, settings) + _settings_problems(settings)
+    if isinstance(settings["push"], dict):
+        problems += _push_problems(settings["push"], defaults["push"])
     if problems:
         raise UsageError(f"{cfg_path}: " + "; ".join(problems))
     return settings
@@ -82,7 +85,8 @@ def _type_problems(defaults: dict[str, Any], merged: dict[str, Any], prefix: str
     """defaults.json 里有的键必须保持原来的 JSON 类型（对象逐层递归检查）。"""
     problems: list[str] = []
     for key, default in defaults.items():
-        if key.startswith("_") or key not in merged:
+        # null 表示可选项，允许的类型由相应字段的规则校验。
+        if key.startswith("_") or key not in merged or default is None:
             continue
         value, name = merged[key], f"{prefix}{key}"
         want = _kind(default)
@@ -108,6 +112,35 @@ def _settings_problems(s: dict[str, Any]) -> list[str]:
         parse_tz(str(s.get("tz", "")))
     except ValueError as exc:
         problems.append(f"`tz`: {exc}")
+    return problems
+
+
+def _push_problems(cfg: dict[str, Any], defaults: dict[str, Any]) -> list[str]:
+    problems: list[str] = []
+    # 拒绝误填的明文密钥字段，避免随 start 的设置快照落盘。
+    if cfg.keys() - defaults.keys():
+        problems.append("unknown field in `push`; use only the settings in references/push.md")
+    if cfg["channel"] not in PUSH_CHANNELS:
+        problems.append(f"`push.channel` must be one of {', '.join(PUSH_CHANNELS)}")
+    if cfg["serverchan_key_env"] == cfg["bark_key_env"]:
+        problems.append("push channels must use different key environment variables")
+    for channel in PUSH_CHANNELS:
+        key = f"{channel}_key_env"
+        name = cfg[key]
+        # 各渠道只读自己的变量，防止 profile 把其他服务的凭据当作设备密钥发出去。
+        if not isinstance(name, str) or not re.fullmatch(
+            rf"(?:[A-Z_][A-Z0-9_]*_)?{channel.upper()}_[A-Z0-9_]+", name
+        ):
+            problems.append(f"`push.{key}` must name a {channel.upper()}_ environment variable")
+    limit = cfg["top_n"]
+    if limit is not None and (type(limit) is not int or limit < 1):
+        problems.append("`push.top_n` must be null or a positive integer")
+    if not _str_list(cfg["tags"]):
+        problems.append("`push.tags` must be a list of non-empty strings")
+    for field in ("min_importance", "alert_threshold"):
+        score = cfg[field]
+        if isinstance(score, (int, float)) and not 0 <= score <= 1:
+            problems.append(f"`push.{field}` must be between 0 and 1")
     return problems
 
 
