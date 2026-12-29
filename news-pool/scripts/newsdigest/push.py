@@ -6,7 +6,6 @@ import argparse
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +36,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     source.add_argument("--test", action="store_true", help="send one test without reading news")
     p.add_argument("--pool", help="pool directory for --test")
     p.add_argument("--profile", help="use this profile instead of the run's profile")
+    p.add_argument("--topic", help="override the public WeChat topic for this push --run")
     p.add_argument("--dry-run", action="store_true", help="preview only, without keys or network")
     p.add_argument(
         "--correction", action="store_true", help="send one revised copy of an accepted digest"
@@ -47,6 +47,8 @@ def register(sub: argparse._SubParsersAction) -> None:
 def cmd_push(args: argparse.Namespace) -> int:
     if args.correction and not args.run:
         raise UsageError("--correction requires push --run")
+    if args.topic is not None and not args.run:
+        raise UsageError("--topic requires push --run")
     if args.run and args.pool:
         raise UsageError("push --run uses the run's pool; --pool is only for --test")
     if args.test:
@@ -68,7 +70,8 @@ def cmd_push(args: argparse.Namespace) -> int:
             raise UsageError("push requires a finalized run; check the run with nd.py status")
         profile = args.profile or run.get("profile_dir") or pool_of(run_dir).profile_dir
         settings = load_settings(Path(profile).expanduser())
-        _dispatch(run_dir, settings, args.dry_run, correction=args.correction)
+        topic = args.topic or run.get("push_topic", "")
+        _dispatch(run_dir, settings, args.dry_run, topic=topic, correction=args.correction)
     if args.dry_run:
         say("next: review the preview; nothing was sent")
     else:
@@ -115,7 +118,7 @@ def after_finalize(run_dir: Path, run: dict[str, Any], *, has_items: bool) -> st
         # 自动推送是可选步骤。缺少微信密钥时不排版、不创建发送记录、不要求补发。
         if cfg["channel"] == "serverchan" and not channels.key_is_set(cfg):
             return f"skipped ({cfg['serverchan_key_env']} missing)"
-        _dispatch(run_dir, settings, False, progress=progress)
+        _dispatch(run_dir, settings, False, topic=run.get("push_topic", ""), progress=progress)
     except channels.DeliveryUnknown as exc:
         warn(f"push: {exc}; news saved; check delivery before retrying")
         return _wechat_result(cfg, progress, "delivery unknown")
@@ -135,7 +138,7 @@ def _wechat_result(cfg: dict[str, Any], progress: _Progress, error: str = "") ->
 
 
 def _messages(
-    run_dir: Path, settings: dict[str, Any], *, correction: bool = False
+    run_dir: Path, settings: dict[str, Any], *, topic: str, correction: bool = False
 ) -> list[tuple[str, list[Brief]]]:
     pool = pool_of(run_dir)
     cfg = settings["push"]
@@ -148,9 +151,7 @@ def _messages(
         manifest = read_json(run_dir / MANIFEST_FILE)
         if manifest["run_id"] != run_dir.name or not isinstance(manifest["items"], list):
             raise ValueError
-        # 时间窗终点本身不在窗口内。回补到次日零点的新闻要显示前一天。
         end = from_iso(manifest["window"]["end"])
-        date = (end - timedelta.resolution).date().isoformat()
         chosen = 0
         for entry in sorted(manifest["items"], key=news_order):
             # 旧快讯的回执仍按原清单排名识别。
@@ -165,12 +166,12 @@ def _messages(
                 if tags and (not item or not tags.intersection(item.get("tags", []))):
                     continue
                 if channel == "serverchan":
-                    # 标签只用于本地筛选，排版时只传微信正文需要的字段。
+                    # 标签只用于本地筛选，排版时只传微信卡片和正文需要的字段。
                     entry = _reader_entry(entry, item)
             chosen += 1
             if cfg["alerts"] and score >= cfg["alert_threshold"]:
                 if not correction:
-                    alert = render_briefs(channel, [entry], date, alert=True)
+                    alert = render_briefs(channel, [entry], end, topic=topic, alert=True)
                     messages.append((f"alert-{rank}", alert))
             else:
                 digest.append(entry)
@@ -178,7 +179,8 @@ def _messages(
                 break
         if digest:
             name = "digest-correction" if correction else "digest"
-            messages.append((name, render_briefs(channel, digest, date, correction=correction)))
+            briefs = render_briefs(channel, digest, end, topic=topic, correction=correction)
+            messages.append((name, briefs))
     except (KeyError, ValueError, TypeError, AttributeError, OSError) as exc:
         raise UsageError(
             f"cannot read the digest in {run_dir}; check manifest.json and items"
@@ -189,6 +191,7 @@ def _messages(
 def _reader_entry(entry: dict[str, Any], item: dict[str, Any] | None) -> dict[str, Any]:
     fields = ("title_zh", "summary", "importance", "source_name", "published_at", "url")
     row = {key: entry[key] for key in fields}
+    row["category"] = entry.get("category", "")
     if item is None:
         return {**row, "missing": True}
     for key in (
@@ -215,6 +218,7 @@ def _dispatch(
     settings: dict[str, Any],
     dry_run: bool,
     *,
+    topic: str,
     correction: bool = False,
     progress: _Progress | None = None,
 ) -> None:
@@ -226,7 +230,7 @@ def _dispatch(
             raise UsageError("--correction requires an accepted digest on the same channel")
         if any(folder.glob("*.pending")):
             raise PushFailed(f"push pending in {folder}; check delivery before retrying")
-    messages = _messages(run_dir, settings, correction=correction)
+    messages = _messages(run_dir, settings, topic=topic, correction=correction)
     if not messages:
         say("push skipped: no matching items")
         return

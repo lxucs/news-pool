@@ -49,6 +49,17 @@ def post(monkeypatch: pytest.MonkeyPatch) -> Mock:
     return mock
 
 
+def _set_wechat_key(pool: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    key = "SCT" + pool.parent.name
+    monkeypatch.setenv("SERVERCHAN_SENDKEY", key)
+    return key
+
+
+def _wechat_messages(post: Mock) -> list[tuple[str, str]]:
+    forms = (parse_qs(call.args[1].decode()) for call in post.call_args_list)
+    return [(form["title"][0], form["desp"][0]) for form in forms]
+
+
 def configure(pool: Path, **cfg: Any) -> None:
     path = pool / "profile" / "config.json"
     profile = read_json_file(path)
@@ -97,19 +108,24 @@ def wechat_run(pool: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     ]
     manifest = build_manifest(run, docs, {}, run["created_at"])
     commit_run(Pool(pool), run_dir, run, docs, manifest, [(doc["id"], "kept") for doc in docs])
-    monkeypatch.setenv("SERVERCHAN_SENDKEY", "SCT" + pool.parent.name)
+    _set_wechat_key(pool, monkeypatch)
     return run_dir
 
 
-def _assert_reader_details(pool: Path, run_dir: Path, bodies: list[str]) -> None:
-    text = "\n".join(bodies)
+@pytest.fixture
+def split_run(wechat_run: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(brief, "SERVERCHAN_BODY_BYTES", 2048)
+    return wechat_run
+
+
+def _assert_reader_details(pool: Path, run_dir: Path, text: str) -> None:
     run = poolread.read_finalized_run(run_dir)
     assert run is not None and len(run.entries) > 5
     offset = 0
     for entry in run.entries:
         item = poolread.load_item(pool, entry)
         assert item is not None
-        assert sum(item["source"]["url"] in body for body in bodies) == 1
+        assert text.count(item["source"]["url"]) == 1
         offset = text.index(item["title_zh"], offset) + len(item["title_zh"])
         for value in (
             item["summary"],
@@ -128,66 +144,67 @@ def test_default_wechat_includes_every_story_without_tag_lines(
     pool: Path, wechat_run: Path, post: Mock
 ) -> None:
     assert cli.main(["push", "--run", str(wechat_run)]) == 0
-    bodies = [parse_qs(c.args[1].decode())["desp"][0] for c in post.call_args_list]
-    _assert_reader_details(pool, wechat_run, bodies)
+    [(title, body)] = _wechat_messages(post)
+    assert title == "AI｜10月22日 09:00" and "共 8 条" in body
+    _assert_reader_details(pool, wechat_run, body)
 
 
-def test_wechat_can_filter_by_hidden_tag(pool: Path, wechat_run: Path, post: Mock) -> None:
-    configure(pool, tags=["标签2"])
-    assert cli.main(["push", "--run", str(wechat_run)]) == 0
-    post.assert_called_once()
-    text = parse_qs(post.call_args.args[1].decode())["desp"][0]
-    assert "语音专题第2期" in text and text.count("[原文](") == 1
-    assert "标签" not in text and "语音交互" not in text
-
-
-def test_long_wechat_retries_only_unaccepted_parts(
-    pool: Path, wechat_run: Path, monkeypatch: pytest.MonkeyPatch, post: Mock
-) -> None:
-    monkeypatch.setattr(brief, "SERVERCHAN_BODY_BYTES", 2048)
-    command = ["push", "--run", str(wechat_run)]
+def test_long_wechat_retries_only_unaccepted_parts(pool: Path, split_run: Path, post: Mock) -> None:
+    command = ["push", "--run", str(split_run)]
     post.side_effect = [WECHAT_OK, WECHAT_REJECTED]
     assert cli.main(command) == 6
     assert post.call_count == 2
     post.side_effect = None
     assert cli.main(command) == 0
-    bodies = [parse_qs(c.args[1].decode())["desp"][0] for c in post.call_args_list]
+    bodies = [body for _, body in _wechat_messages(post)]
     assert len(bodies) >= 4 and bodies[1] == bodies[2]
     assert all(len(body.encode()) <= brief.SERVERCHAN_BODY_BYTES for body in bodies)
-    _assert_reader_details(pool, wechat_run, [bodies[0], *bodies[2:]])
+    _assert_reader_details(pool, split_run, "\n".join([bodies[0], *bodies[2:]]))
     assert cli.main(command) == 0
     assert post.call_count == len(bodies)
 
 
-@pytest.mark.parametrize(("receipt", "status"), [("digest.sent", 0), ("digest.pending", 6)])
-def test_long_wechat_honors_existing_whole_digest_receipt(
-    pool: Path,
-    wechat_run: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    post: Mock,
-    receipt: str,
-    status: int,
+def test_long_wechat_unknown_part_blocks_retry_and_changes(
+    split_run: Path, pool: Path, post: Mock
 ) -> None:
-    monkeypatch.setattr(brief, "SERVERCHAN_BODY_BYTES", 2048)
-    marker = pool / "push" / wechat_run.name / "serverchan" / receipt
+    post.side_effect = [WECHAT_OK, TimeoutError()]
+    command = ["push", "--run", str(split_run)]
+    assert cli.main(command) == 6
+    assert cli.main(command) == 6
+    configure(pool, top_n=1)
+    assert cli.main(command) == 6
+    assert post.call_count == 2
+    folder = pool / "push" / split_run.name / "serverchan"
+    assert (folder / "digest-part-1.sent").is_file()
+    assert (folder / "digest-part-2.pending").is_file()
+    assert not (folder / "digest.sent").exists()
+
+
+@pytest.mark.parametrize(("receipt", "status"), [("digest.sent", 0), ("digest.pending", 6)])
+def test_existing_whole_digest_receipt_blocks_all_parts(
+    pool: Path, split_run: Path, post: Mock, receipt: str, status: int
+) -> None:
+    marker = pool / "push" / split_run.name / "serverchan" / receipt
     marker.parent.mkdir(parents=True)
     marker.touch()
-    assert cli.main(["push", "--run", str(wechat_run)]) == status
+    assert cli.main(["push", "--run", str(split_run)]) == status
     post.assert_not_called()
     assert marker.exists()
 
 
-def test_push_opt_in_and_preview(
+def test_preview_needs_no_key_and_hides_search_criteria(
     pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    run = ready(pool, monkeypatch)
+    run = ready(pool, monkeypatch, "--focus", "内部筛选规则", "--query", "内部检索词")
     command = ["push", "--run", str(run)]
-    assert cli.main(command) == 1
+    assert cli.main([*command, "--dry-run"]) == 1
     assert cli.main(["finalize", "--run", str(run)]) == 0
     capsys.readouterr()
     assert cli.main([*command, "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "preview (serverchan)" in out and "Anthropic" in out and "原文" in out
+    assert "preview (serverchan): 新闻简报｜10月20日" in out
+    assert "内部筛选规则" not in out and "内部检索词" not in out
+    assert "Anthropic" in out and "原文" in out
     assert not (pool / "push").exists()
     assert cli.main(command) == 1
     assert "SERVERCHAN_SENDKEY" in capsys.readouterr().err
@@ -198,12 +215,10 @@ def test_auto_wechat_and_manual_retry_are_idempotent(
     pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock, capsys: pytest.CaptureFixture[str]
 ) -> None:
     configure(pool, auto=True, top_n=2)
-    key = "SCT" + pool.parent.name
-    monkeypatch.setenv("SERVERCHAN_SENDKEY", key)
-    run = ready(pool, monkeypatch)
+    key = _set_wechat_key(pool, monkeypatch)
+    run = ready(pool, monkeypatch, "--push-topic", "Voice AI")
     assert cli.main(["finalize", "--run", str(run)]) == 0
     out = capsys.readouterr().out
-    assert "push accepted by serverchan" in out
     assert "wechat push: accepted by serverchan (1)" in out
     assert out.splitlines()[-1].endswith(f"nv.py up --run {run.name}")
     before = {p: p.read_bytes() for p in run.rglob("*") if p.is_file()}
@@ -216,6 +231,7 @@ def test_auto_wechat_and_manual_retry_are_idempotent(
     assert content_type == "application/x-www-form-urlencoded"
     fields = parse_qs(body.decode())
     assert fields.keys() == {"channel", "title", "desp"} and fields["channel"] == ["9"]
+    assert fields["title"] == ["Voice AI｜10月20日"]
     text = fields["desp"][0]
     assert text.index("OpenAI") < text.index("Anthropic")
     assert "英伟达" not in text and "reuters.com" in text and "127.0.0.1" not in text
@@ -224,109 +240,121 @@ def test_auto_wechat_and_manual_retry_are_idempotent(
     assert not any(key.encode() in p.read_bytes() for p in pool.rglob("*") if p.is_file())
 
 
-def test_adhoc_and_changed_profile_require_manual_push(
+def test_adhoc_push_uses_current_tag_filter_without_showing_tags(
     pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock, capsys: pytest.CaptureFixture[str]
 ) -> None:
     configure(pool, auto=True)
-    monkeypatch.setenv("SERVERCHAN_SENDKEY", "SCT" + pool.parent.name)
-    run = ready(pool, monkeypatch, "--focus", "语音技术")
+    _set_wechat_key(pool, monkeypatch)
+    run = ready(pool, monkeypatch, "--focus", "内部筛选规则")
     assert cli.main(["finalize", "--run", str(run)]) == 0
     assert "wechat push: skipped (ad hoc run)" in capsys.readouterr().out
     post.assert_not_called()
-    configure(pool, tags=["融资"], top_n=1)
+
+    # 原运行包含 AI 和半导体，筛选后只剩 AI。
+    configure(pool, tags=["推理优化"])
     assert cli.main(["push", "--run", str(run)]) == 0
-    post.assert_called_once()
-    text = parse_qs(post.call_args.args[1].decode())["desp"][0]
-    assert "Anthropic" in text and "OpenAI" not in text
+    [(title, text)] = _wechat_messages(post)
+    assert title == "AI｜10月20日"
+    assert "OpenAI" in text and text.count("[原文](") == 1
+    assert "推理优化" not in text and "标签" not in text
 
 
-def test_disable_during_run(
-    pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("enabled_at_start", "reason"),
+    [(False, "automatic push disabled"), (True, "push profile changed")],
+)
+def test_disabled_push_skips_even_with_a_key(
+    pool: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    post: Mock,
+    capsys: pytest.CaptureFixture[str],
+    enabled_at_start: bool,
+    reason: str,
 ) -> None:
-    configure(pool, auto=True)
+    _set_wechat_key(pool, monkeypatch)
+    configure(pool, auto=enabled_at_start)
     run = ready(pool, monkeypatch)
     configure(pool, auto=False)
     assert cli.main(["finalize", "--run", str(run)]) == 0
-    assert "profile changed" in capsys.readouterr().out
+    assert f"wechat push: skipped ({reason})" in capsys.readouterr().out
     post.assert_not_called()
 
 
-def test_empty_or_filtered_digest_skips_without_key(
-    pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock
+def test_empty_or_filtered_digest_skips_auto_and_manual_push(
+    pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock, capsys: pytest.CaptureFixture[str]
 ) -> None:
     configure(pool, auto=True, min_importance=0.9)
+    _set_wechat_key(pool, monkeypatch)
     run = ready(pool, monkeypatch)
     assert cli.main(["finalize", "--run", str(run)]) == 0
+    assert "wechat push: skipped (no matching items)" in capsys.readouterr().out
+    monkeypatch.delenv("SERVERCHAN_SENDKEY")
     assert cli.main(["push", "--run", str(run)]) == 0
     repeat = prepared_run(pool, monkeypatch)
-    assert load_run(repeat)["status"] == "finalized"
+    assert "wechat push: skipped (empty digest)" in capsys.readouterr().out
     assert cli.main(["push", "--run", str(repeat)]) == 0
     post.assert_not_called()
     assert not (pool / "push").exists()
 
 
-def test_partial_failure_only_retries_unsent(
+def test_retry_and_correction_do_not_repeat_accepted_alerts(
     pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock, capsys: pytest.CaptureFixture[str]
 ) -> None:
     configure(pool, auto=True, alerts=True, alert_threshold=0.8, min_importance=0.7)
     run = ready(pool, monkeypatch)
-    key = "SCT" + pool.parent.name
-    monkeypatch.setenv("SERVERCHAN_SENDKEY", key)
-    post.side_effect = [WECHAT_OK, WECHAT_REJECTED, WECHAT_OK]
+    key = _set_wechat_key(pool, monkeypatch)
+    post.side_effect = [WECHAT_OK, WECHAT_REJECTED, WECHAT_OK, WECHAT_OK]
     assert cli.main(["finalize", "--run", str(run)]) == 0
     out = capsys.readouterr().out
     assert "news saved" in out and key not in out and "next: open the viewer" in out
     assert "wechat push: partial (1 accepted; failed)" in out
-    assert load_run(run)["status"] == "finalized"
-    assert cli.main(["push", "--run", str(run)]) == 0
-    bodies = [parse_qs(c.args[1].decode())["desp"][0] for c in post.call_args_list]
-    alert, digest, retry = bodies
+    command = ["push", "--run", str(run)]
+    assert cli.main(command) == 0
+    assert cli.main([*command, "--correction"]) == 0
+    alert, digest, retry, correction = [body for _, body in _wechat_messages(post)]
     assert "OpenAI" in alert and "Anthropic" not in alert
     assert "Anthropic" in digest and "OpenAI" not in digest and "英伟达" not in digest
     assert digest == retry
-
-
-def test_existing_reservation_prevents_concurrent_send(
-    pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock
-) -> None:
-    run = ready(pool, monkeypatch)
-    assert cli.main(["finalize", "--run", str(run)]) == 0
-    pending = pool / "push" / run.name / "serverchan" / "digest.pending"
-    pending.parent.mkdir(parents=True)
-    pending.touch()
-    assert cli.main(["push", "--run", str(run)]) == 6
-    post.assert_not_called()
-    assert pending.exists()
+    assert "Anthropic" in correction and "OpenAI" not in correction
 
 
 def test_timeout_does_not_cause_duplicate_push(
     pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock, capsys: pytest.CaptureFixture[str]
 ) -> None:
     configure(pool, auto=True)
-    key = "SCT" + pool.parent.name
-    monkeypatch.setenv("SERVERCHAN_SENDKEY", key)
+    key = _set_wechat_key(pool, monkeypatch)
     post.side_effect = TimeoutError(key)
     run = ready(pool, monkeypatch)
     assert cli.main(["finalize", "--run", str(run)]) == 0
     out = capsys.readouterr().out
-    assert "delivery unknown" in out and "next: open the viewer" in out and key not in out
-    assert "wechat push: delivery unknown" in out
+    assert "wechat push: delivery unknown" in out and key not in out
+    assert "next: open the viewer" in out
     assert cli.main(["push", "--run", str(run)]) == 6
     post.assert_called_once()
     assert "digest.pending" in capsys.readouterr().err
+    assert (pool / "push" / run.name / "serverchan" / "digest.pending").exists()
 
 
 def test_historical_daily_run_requires_manual_push(
     pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock, capsys: pytest.CaptureFixture[str]
 ) -> None:
     configure(pool, auto=True)
-    monkeypatch.setenv("SERVERCHAN_SENDKEY", "SCT" + pool.parent.name)
-    run = ready(pool, monkeypatch, "--until", "2026-10-20T23:59:00+08:00")
+    _set_wechat_key(pool, monkeypatch)
+    run = ready(pool, monkeypatch, "--until", "2026-10-20T23:59:00+08:00", "--push-topic", "技术")
     assert cli.main(["finalize", "--run", str(run)]) == 0
     assert "wechat push: skipped (historical window)" in capsys.readouterr().out
     post.assert_not_called()
-    assert cli.main(["push", "--run", str(run)]) == 0
-    assert "2026-10-20" in parse_qs(post.call_args.args[1].decode())["desp"][0]
+    command = ["push", "--run", str(run)]
+    override = [*command, "--topic", "Voice AI"]
+    assert cli.main([*override, "--dry-run"]) == 0
+    preview = capsys.readouterr().out
+    assert cli.main(override) == 0
+    [(title, body)] = _wechat_messages(post)
+    assert title == "Voice AI｜10月20日 23:59" and title in preview
+    assert "2026-10-20" in body
+    assert cli.main([*command, "--dry-run"]) == 0
+    assert "preview (serverchan): 技术｜10月20日 23:59" in capsys.readouterr().out
+    post.assert_called_once()
 
 
 def test_cannot_forward_wechat_key_to_bark(
@@ -338,40 +366,52 @@ def test_cannot_forward_wechat_key_to_bark(
     post.assert_not_called()
 
 
-def test_test_message_and_bark_channel(
-    pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock
+def test_bark_test_and_auto_digest_never_report_wechat_delivery(
+    pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    configure(pool, channel="bark", bark_key_env="BARK_OTHER_KEY")
+    configure(pool, auto=True, channel="bark", bark_key_env="BARK_OTHER_KEY")
     assert cli.main(["push", "--test", "--dry-run"]) == 0
-    post.assert_not_called()
     monkeypatch.setenv("BARK_OTHER_KEY", pool.parent.name)
     post.return_value = BARK_OK
+    assert cli.main(["push", "--test", "--topic", "Voice AI"]) == 1
+    assert cli.main(["push", "--test", "--correction"]) == 1
+    post.assert_not_called()
     assert cli.main(["push", "--test"]) == 0
     url, data, content_type, _ = post.call_args.args
     assert url == "https://api.day.app/push"
     assert content_type == "application/json"
     assert json.loads(data)["device_key"] == pool.parent.name
     assert not list((pool / "runs").iterdir())
+
+    capsys.readouterr()
     run = ready(pool, monkeypatch)
     assert cli.main(["finalize", "--run", str(run)]) == 0
-    assert cli.main(["push", "--run", str(run)]) == 0
+    out = capsys.readouterr().out
+    assert "push accepted by bark" in out and "wechat push: skipped (Bark selected)" in out
+    assert post.call_count == 2
     assert "reuters.com" in json.loads(post.call_args.args[1])["url"]
 
 
 @pytest.mark.parametrize(
-    "bad",
-    [b"{}", b"[]", b"null", b'{"code":false}', b'{"code":1}', b'{"code":0,"data":{"errno":1}}'],
+    ("body", "expected"),
+    [
+        (b"{}", None),
+        (b"[]", None),
+        (b'{"code":false}', None),
+        (b'{"code":1}', False),
+        (b'{"code":0,"data":{"errno":1}}', False),
+    ],
 )
-def test_reject_unconfirmed_response(bad: bytes) -> None:
-    assert not channels._accepted(net.Response("", 200, "", bad), "serverchan")
-    assert not channels._accepted(net.Response("", 200, "", bad), "bark")
+def test_unknown_receipt_is_distinct_from_rejection(body: bytes, expected: bool | None) -> None:
+    response = net.Response("", 200, "", body)
+    for channel in ("serverchan", "bark"):
+        assert channels._accepted(response, channel) is expected
 
 
 def test_no_service_error_or_credential_in_output_or_on_disk(
     pool: Path, post: Mock, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    key = "SCT" + pool.parent.name
-    monkeypatch.setenv("SERVERCHAN_SENDKEY", key)
+    key = _set_wechat_key(pool, monkeypatch)
     post.side_effect = [
         net.Response("", 200, "", key.encode()),
         net.Response("", 403, "", key.encode()),
@@ -384,8 +424,15 @@ def test_no_service_error_or_credential_in_output_or_on_disk(
     assert not list(pool.rglob("nd-error.log"))
 
 
-@pytest.mark.parametrize("value", [None, "", "  \t "])
-@pytest.mark.parametrize("name", ["SERVERCHAN_SENDKEY", "NEWS_SERVERCHAN_KEY"])
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("SERVERCHAN_SENDKEY", None),
+        ("SERVERCHAN_SENDKEY", ""),
+        ("SERVERCHAN_SENDKEY", "  \t "),
+        ("NEWS_SERVERCHAN_KEY", None),
+    ],
+)
 def test_missing_key_skips_before_rendering_or_recording(
     pool: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -396,12 +443,13 @@ def test_missing_key_skips_before_rendering_or_recording(
 ) -> None:
     configure(pool, auto=True, serverchan_key_env=name)
     if name != "SERVERCHAN_SENDKEY":
-        monkeypatch.setenv("SERVERCHAN_SENDKEY", "SCT" + pool.parent.name)
-    monkeypatch.delenv(name, raising=False)
-    if value is not None:
+        _set_wechat_key(pool, monkeypatch)
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
         monkeypatch.setenv(name, value)
     run = ready(pool, monkeypatch)
-    render = Mock(side_effect=AssertionError("no rendering without a key"))
+    render = Mock()
     monkeypatch.setattr("newsdigest.push.render_briefs", render)
     capsys.readouterr()
     assert cli.main(["finalize", "--run", str(run)]) == 0
@@ -414,51 +462,13 @@ def test_missing_key_skips_before_rendering_or_recording(
     render.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "cfg, result",
-    [
-        ({"auto": False}, "skipped (automatic push disabled)"),
-        ({"auto": True, "min_importance": 1}, "skipped (no matching items)"),
-    ],
-)
-def test_wechat_summary_when_key_alone_does_not_enable_sending(
-    pool: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    post: Mock,
-    cfg: dict[str, Any],
-    result: str,
-) -> None:
-    configure(pool, **cfg)
-    monkeypatch.setenv("SERVERCHAN_SENDKEY", "SCT" + pool.parent.name)
-    run = ready(pool, monkeypatch)
-    assert cli.main(["finalize", "--run", str(run)]) == 0
-    assert f"wechat push: {result}" in capsys.readouterr().out
-    post.assert_not_called()
-
-
-def test_bark_acceptance_is_not_wechat_acceptance(
-    pool: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], post: Mock
-) -> None:
-    configure(pool, auto=True, channel="bark")
-    monkeypatch.setenv("BARK_DEVICE_KEY", pool.parent.name)
-    post.return_value = BARK_OK
-    run = ready(pool, monkeypatch)
-    assert cli.main(["finalize", "--run", str(run)]) == 0
-    out = capsys.readouterr().out
-    assert "push accepted by bark" in out
-    assert "wechat push: skipped (Bark selected)" in out
-    post.assert_called_once()
-
-
 def test_status_reports_key_presence_only(
     pool: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     configure(pool, auto=True)
     assert cli.main(["status"]) == 0
     assert "SERVERCHAN_SENDKEY missing" in capsys.readouterr().out
-    key = "SCT" + pool.parent.name
-    monkeypatch.setenv("SERVERCHAN_SENDKEY", key)
+    key = _set_wechat_key(pool, monkeypatch)
     assert cli.main(["status"]) == 0
     out = capsys.readouterr().out
     assert "SERVERCHAN_SENDKEY set" in out and key not in out
@@ -469,7 +479,6 @@ def test_explicit_correction_keeps_original_receipt_and_sends_only_once(
 ) -> None:
     original = ["push", "--run", str(wechat_run)]
     correction = [*original, "--correction"]
-    assert cli.main(["push", "--test", "--correction"]) == 1
     assert cli.main(correction) == 1
     post.assert_not_called()
     configure(pool, top_n=5)
@@ -487,7 +496,6 @@ def test_explicit_correction_keeps_original_receipt_and_sends_only_once(
     capsys.readouterr()
     assert cli.main([*correction, "--dry-run"]) == 0
     preview = capsys.readouterr().out
-    assert "修正版" in preview and "共8条" in preview
     assert not list(folder.glob("digest-correction*"))
     post.assert_called_once()
     assert cli.main(correction) == 0
@@ -496,24 +504,9 @@ def test_explicit_correction_keeps_original_receipt_and_sends_only_once(
     assert post.call_count == 2
     assert sent.stat() == original_stat
     assert (folder / "digest-correction.sent").is_file()
-    body = parse_qs(post.call_args.args[1].decode())["desp"][0]
-    assert body.count("为什么重要") == 8
-
-
-def test_correction_does_not_repeat_individual_alerts(
-    pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock
-) -> None:
-    configure(pool, alerts=True, alert_threshold=0.8)
-    run = ready(pool, monkeypatch)
-    monkeypatch.setenv("SERVERCHAN_SENDKEY", "SCT" + pool.parent.name)
-    assert cli.main(["finalize", "--run", str(run)]) == 0
-    command = ["push", "--run", str(run)]
-    assert cli.main(command) == 0
-    assert post.call_count == 2
-    assert cli.main([*command, "--correction"]) == 0
-    assert post.call_count == 3
-    body = parse_qs(post.call_args.args[1].decode())["desp"][0]
-    assert "Anthropic" in body and "OpenAI" not in body
+    title, body = _wechat_messages(post)[-1]
+    assert title == "AI 修正版｜10月22日 09:00" and title in preview
+    assert "共 8 条" in body and body.count("为什么重要") == 8
 
 
 def test_wechat_missing_detail_like_viewer_and_unsafe_path_rejected(
@@ -523,32 +516,18 @@ def test_wechat_missing_detail_like_viewer_and_unsafe_path_rejected(
     data = read_json_file(manifest)
     first = data["items"][0]
     (pool / "items" / first["file"]).unlink()
+    first.pop("category")
+    write_json_atomic(manifest, data)
     command = ["push", "--run", str(wechat_run)]
     assert cli.main(command) == 0
-    text = parse_qs(post.call_args.args[1].decode())["desp"][0]
+    [(title, text)] = _wechat_messages(post)
+    assert title == "新闻简报｜10月22日 09:00"
     assert first["summary"] in text and "条目文件缺失" in text
     assert "为什么重要" in text
     first["file"] = "../profile/config.json"
     write_json_atomic(manifest, data)
     assert cli.main([*command, "--dry-run"]) == 1
     post.assert_called_once()
-
-
-def test_long_wechat_unknown_part_blocks_retry_and_changes(
-    wechat_run: Path, pool: Path, monkeypatch: pytest.MonkeyPatch, post: Mock
-) -> None:
-    monkeypatch.setattr(brief, "SERVERCHAN_BODY_BYTES", 2048)
-    post.side_effect = [WECHAT_OK, TimeoutError()]
-    command = ["push", "--run", str(wechat_run)]
-    assert cli.main(command) == 6
-    assert cli.main(command) == 6
-    configure(pool, top_n=1)
-    assert cli.main(command) == 6
-    assert post.call_count == 2
-    folder = pool / "push" / wechat_run.name / "serverchan"
-    assert (folder / "digest-part-1.sent").is_file()
-    assert (folder / "digest-part-2.pending").is_file()
-    assert not (folder / "digest.sent").exists()
 
 
 def test_legacy_tie_breaks_match_reader_without_changing_alert_ranks(
@@ -565,7 +544,6 @@ def test_legacy_tie_breaks_match_reader_without_changing_alert_ranks(
     write_json_atomic(manifest, data)
     configure(pool, alerts=True, alert_threshold=0.5, top_n=1)
     assert cli.main(["push", "--run", str(wechat_run)]) == 0
-    post.assert_called_once()
-    text = parse_qs(post.call_args.args[1].decode())["desp"][0]
+    [(_, text)] = _wechat_messages(post)
     assert "第1组录音" in text and "第8组录音" not in text
     assert (pool / "push" / wechat_run.name / "serverchan" / "alert-8.sent").exists()

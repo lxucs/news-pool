@@ -63,6 +63,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--skip", help="comma-separated source ids/groups to leave out")
     p.add_argument("--query", action="append", default=[], help="search query; makes the run adhoc")
     p.add_argument("--focus", help="what to keep, in one sentence; makes the run adhoc")
+    p.add_argument("--push-topic", default="", help="short public topic for WeChat titles only")
     span = p.add_mutually_exclusive_group()
     span.add_argument("--hours", type=float, help="window: the past N hours, for every source")
     span.add_argument("--since", help="window start (ISO 8601), for every source")
@@ -176,6 +177,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         "stage": STAGE_STARTED,
         "criterion": criterion,
         "focus": focus,
+        "push_topic": args.push_topic.strip(),
         "queries": queries,
         "window": {
             "start": overall.start.isoformat(),

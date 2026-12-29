@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 from .normalize import from_iso, public_article_url
@@ -143,11 +144,22 @@ def _story(number: int, entry: dict[str, Any], capacity: int) -> Iterator[str]:
     yield from _pack(paragraphs, capacity)
 
 
+def _wechat_topic(topic: str, entries: list[dict[str, Any]]) -> str:
+    # 筛选要求和检索词可能含私人信息。未指定公开主题时只取本条消息的共同分类。
+    name = _plain(topic)
+    if not name:
+        categories = {entry.get("category", "") for entry in entries}
+        if len(categories) == 1:
+            name = _plain(categories.pop())
+    return name or "新闻简报"
+
+
 def render_briefs(
     channel: str,
     entries: list[dict[str, Any]],
-    date: str,
+    end: datetime,
     *,
+    topic: str = "",
     alert: bool = False,
     correction: bool = False,
 ) -> list[Brief]:
@@ -156,26 +168,32 @@ def render_briefs(
         raise ValueError("expected serverchan or bark")
     if not entries:
         return []
-    lead = _plain(entries[0]["title_zh"] or entries[0]["title"])
+    # 终点不在时间窗内。回补到次日零点时，日期归前一天，卡片上也不拼接 00:00。
+    date = (end - timedelta.resolution).date()
     label = "快讯" if alert else "修正版" if correction else ""
-    prefix = f"{label}｜" if label else ""
-    suffix = "" if alert else f"｜共{len(entries)}条"
     header = f"{date} · {label or '新闻简报'}"
-
-    def title(part: str = "") -> str:
-        room = SERVERCHAN_TITLE_CHARS - len(prefix + part + suffix)
-        return prefix + part + _short(lead, room) + suffix
-
     if channel == "bark":
-        return [_bark_brief(entries, title(), header)]
+        lead = _plain(entries[0]["title_zh"] or entries[0]["title"])
+        prefix = f"{label}｜" if label else ""
+        suffix = "" if alert else f"｜共{len(entries)}条"
+        room = SERVERCHAN_TITLE_CHARS - len(prefix + suffix)
+        return [_bark_brief(entries, prefix + _short(lead, room) + suffix, header)]
+
+    name = _wechat_topic(topic, entries)
+    stamp = f"{date.month}月{date.day}日"
+    if date == end.date():
+        stamp += f" {end:%H:%M}"
     header = f"**{header}**" + ("" if alert else f"　共 {len(entries)} 条") + "\n\n"
     capacity = SERVERCHAN_BODY_BYTES - len(header.encode())
     stories = (chunk for n, row in enumerate(entries, 1) for chunk in _story(n, row, capacity))
     pages = list(_pack(stories, capacity, separator="\n\n---\n\n"))
-    return [
-        Brief(title(f"{i}/{len(pages)}｜" if len(pages) > 1 else ""), header + page)
-        for i, page in enumerate(pages, 1)
-    ]
+
+    def title(number: int) -> str:
+        part = f" {number}/{len(pages)}" if len(pages) > 1 else ""
+        suffix = (f" {label}" if label else "") + f"｜{stamp}{part}"
+        return _short(name, SERVERCHAN_TITLE_CHARS - len(suffix)) + suffix
+
+    return [Brief(title(i), header + page) for i, page in enumerate(pages, 1)]
 
 
 def _fits_bark(brief: Brief) -> bool:
