@@ -170,9 +170,8 @@ def test_wechat_escapes_detail_fields_and_filters_related_links() -> None:
         title="原题 <img src=x>",
         synopsis="![图片](https://internal.example.com)",
         key_points=["[隐藏链接](javascript:example)"],
-        tags=["**外来标签**"],
+        why_it_matters="**未转义文本**",
         flags={"needs_review": True},
-        entities={"people": ["某位作者"]},
         related=[
             {
                 "title": "报道 [图](https://internal.example.com)",
@@ -186,8 +185,8 @@ def test_wechat_escapes_detail_fields_and_filters_related_links() -> None:
         llm={"model": "模型名称"},
     )
     (msg,) = render_briefs("serverchan", [row], DATE)
-    assert "待核实" in msg.body and "某位作者" in msg.body
-    assert r"\*\*外来标签\*\*" in msg.body
+    assert "待核实" in msg.body
+    assert r"\*\*未转义文本\*\*" in msg.body
     assert "相关来源" in msg.body and "2026-10-20 10:00" in msg.body
     assert msg.body.count("](") == 1 and FIRST in msg.body
     for value in (
@@ -195,11 +194,27 @@ def test_wechat_escapes_detail_fields_and_filters_related_links() -> None:
         "internal",
         "![",
         "<img",
-        "**外来标签**",
+        "**未转义文本**",
         "私密笔记",
         "私有配置",
         "模型名称",
     ):
+        assert value not in msg.body
+
+
+@pytest.mark.parametrize("alert", [False, True])
+def test_wechat_omits_tag_and_entity_lines(alert: bool) -> None:
+    row = _entry()
+    row.update(
+        category="示例分类",
+        region="CN",
+        run_kind="adhoc",
+        tags=["示例标签"],
+        entities={"people": ["某位作者"], "products": ["某产品"], "companies": ["某公司"]},
+    )
+    (msg,) = render_briefs("serverchan", [row], DATE, alert=alert)
+    assert row["summary"] in msg.body
+    for value in ("标签", "涉及", "示例分类", "中国", "专题", "某位作者", "某产品", "某公司"):
         assert value not in msg.body
 
 

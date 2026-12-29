@@ -20,7 +20,6 @@ BARK_ENVELOPE_BYTES = 512
 
 _INLINE_LINK = re.compile(r"(?:(?:https?|ftp)://|www\.)[^\s<>，。！？]+", re.I)
 _MARKDOWN = re.compile(r"[\\`*_\[\]()~|#!]")
-_REGIONS = {"CN": "中国", "US": "美国", "EU": "欧洲", "JP": "日本", "GLOBAL": "全球"}
 _FLAGS = {"is_breaking": "突发", "is_opinion": "观点", "needs_review": "待核实"}
 
 
@@ -132,16 +131,6 @@ def _story(number: int, entry: dict[str, Any], capacity: int) -> Iterator[str]:
     )
     paragraphs.extend(_pack(points, capacity, separator="\n"))
     add(entry.get("why_it_matters", ""), "**为什么重要**　")
-    topics = [
-        "专题" if entry.get("run_kind") == "adhoc" else "",
-        entry.get("category", ""),
-        _REGIONS.get(entry.get("region", ""), ""),
-        *entry.get("tags", []),
-    ]
-    add(" · ".join(filter(None, topics)), "**标签**　")
-    entities = entry.get("entities", {})
-    names = [name for key in ("companies", "products", "people") for name in entities.get(key, [])]
-    add(" · ".join(names), "**涉及**　")
     if entry.get("title") and entry["title"] != title:
         add(entry["title"], "**原题**　")
     if entry.get("missing"):

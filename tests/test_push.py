@@ -116,20 +116,29 @@ def _assert_reader_details(pool: Path, run_dir: Path, bodies: list[str]) -> None
             item["synopsis"],
             *item["key_points"],
             item["why_it_matters"],
-            *item["tags"],
             item["source"]["name"],
         ):
             assert value in text
+        assert item["tags"] and all(tag not in text for tag in item["tags"])
         for related in item["related"]:
             assert all(related[field] in text for field in ("title", "source_name", "url"))
 
 
-def test_default_wechat_includes_every_reader_detail(
+def test_default_wechat_includes_every_story_without_tag_lines(
     pool: Path, wechat_run: Path, post: Mock
 ) -> None:
     assert cli.main(["push", "--run", str(wechat_run)]) == 0
     bodies = [parse_qs(c.args[1].decode())["desp"][0] for c in post.call_args_list]
     _assert_reader_details(pool, wechat_run, bodies)
+
+
+def test_wechat_can_filter_by_hidden_tag(pool: Path, wechat_run: Path, post: Mock) -> None:
+    configure(pool, tags=["标签2"])
+    assert cli.main(["push", "--run", str(wechat_run)]) == 0
+    post.assert_called_once()
+    text = parse_qs(post.call_args.args[1].decode())["desp"][0]
+    assert "语音专题第2期" in text and text.count("[原文](") == 1
+    assert "标签" not in text and "语音交互" not in text
 
 
 def test_long_wechat_retries_only_unaccepted_parts(

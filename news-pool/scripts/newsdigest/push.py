@@ -165,7 +165,7 @@ def _messages(
                 if tags and (not item or not tags.intersection(item.get("tags", []))):
                     continue
                 if channel == "serverchan":
-                    # 只传阅读器公开展示的字段。缺失详情时保留清单中的标题与摘要。
+                    # 标签只用于本地筛选，排版时只传微信正文需要的字段。
                     entry = _reader_entry(entry, item)
             chosen += 1
             if cfg["alerts"] and score >= cfg["alert_threshold"]:
@@ -187,7 +187,7 @@ def _messages(
 
 
 def _reader_entry(entry: dict[str, Any], item: dict[str, Any] | None) -> dict[str, Any]:
-    fields = ("title_zh", "summary", "category", "importance", "source_name", "published_at", "url")
+    fields = ("title_zh", "summary", "importance", "source_name", "published_at", "url")
     row = {key: entry[key] for key in fields}
     if item is None:
         return {**row, "missing": True}
@@ -198,14 +198,9 @@ def _reader_entry(entry: dict[str, Any], item: dict[str, Any] | None) -> dict[st
         "synopsis",
         "key_points",
         "why_it_matters",
-        "category",
         "published_at",
-        "tags",
-        "region",
-        "entities",
         "flags",
         "related",
-        "run_kind",
     ):
         if key in item:
             row[key] = item[key]
